@@ -31,7 +31,7 @@ cp .env.example .env          # LLM_PROVIDER=fake: sem rede, sem chave
 uvicorn rag_rh.api.main:app --port 8000
 ```
 
-Tela de chat: abra `http://localhost:8000/` (HTML + JS puro servido pela própria API; usa `/ask` e `/ingest`).
+Tela de chat: abra `http://localhost:8000/` (HTML + JS puro servido pela própria API; usa `/ask` e `/ingest`). O painel "Como cheguei nesta resposta" (parâmetros, trechos com score, prompt e tempos) exige `DEBUG_ENABLED=true` no `.env` e o checkbox marcado na tela.
 
 ```bash
 # Status e quantidade de chunks indexados
