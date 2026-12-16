@@ -1,5 +1,6 @@
 """Testes da ingestão e do chunking."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -15,13 +16,41 @@ CHUNK_OVERLAP = 100
 def test_all_six_policies_generate_filled_chunks() -> None:
     """As 6 políticas geram chunks com doc, section e texto preenchidos."""
     chunks = chunk_all(DATA_DIR, CHUNK_SIZE, CHUNK_OVERLAP)
-    expected_docs = {p.stem for p in (DATA_DIR / "policies").glob("*.md")}
+    expected_docs = {p.name for p in (DATA_DIR / "policies").glob("*.md")}
     assert len(expected_docs) == 6
     assert {c.doc for c in chunks} == expected_docs
     for c in chunks:
         assert c.doc and c.section and c.text.strip()
         assert not c.section.startswith("#")
         assert c.id == make_chunk_id(c.doc, c.section, c.text)
+
+
+def test_doc_keeps_md_extension() -> None:
+    """chunk.doc é o nome do arquivo com extensão .md."""
+    chunks = chunk_all(DATA_DIR, CHUNK_SIZE, CHUNK_OVERLAP)
+    assert chunks
+    assert all(c.doc.endswith(".md") for c in chunks)
+
+
+def test_eval_expected_docs_exist_in_chunks() -> None:
+    """Todo expected_doc não nulo de questions.jsonl aparece entre os docs dos chunks."""
+    lines = (DATA_DIR / "evals" / "questions.jsonl").read_text(encoding="utf-8").splitlines()
+    items = [json.loads(line) for line in lines if line.strip()]
+    expected = {item["expected_doc"] for item in items if item.get("expected_doc")}
+    docs = {c.doc for c in chunk_all(DATA_DIR, 800, 100)}
+    assert expected
+    assert expected <= docs, f"ausentes: {sorted(expected - docs)}"
+
+
+def test_embed_text_has_readable_doc_and_section() -> None:
+    """embed_text começa com o nome legível do doc e contém a seção e o trecho."""
+    for c in chunk_all(DATA_DIR, CHUNK_SIZE, CHUNK_OVERLAP):
+        readable = c.doc.replace(".md", "").replace("-", " ").title()
+        assert c.embed_text.startswith(f"{readable} — ")
+        assert c.section in c.embed_text
+        assert c.embed_text.endswith(c.text)
+    ferias = chunk_document(DATA_DIR / "policies" / "ferias.md", CHUNK_SIZE, CHUNK_OVERLAP)
+    assert any(c.embed_text.startswith("Ferias — Fracionamento\n") for c in ferias)
 
 
 def test_positions_are_sequential_per_doc() -> None:

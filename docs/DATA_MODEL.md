@@ -1,6 +1,6 @@
 # Modelo de dados
 
-**Chunk**: `id` (sha256 de doc+seção+texto), `doc` (nome do arquivo), `section` (título), `text`, `position`.
+**Chunk**: `id` (sha256 de doc+seção+texto), `doc` (nome do arquivo com extensão, ex.: `ferias.md`), `section` (título), `text` (trecho exibido nas fontes), `position`, `embed_text` (`"<Doc Legível> — <seção>\n<texto>"`, usado para gerar o embedding).
 
 **Resposta de /ask**:
 ```json
