@@ -15,5 +15,14 @@ API de perguntas e respostas sobre políticas de RH usando **RAG (Retrieval-Augm
 ## Stack
 Python 3.12 · FastAPI · Pydantic · Chroma · cliente compatível com OpenAI (OpenAI, Azure OpenAI, OpenRouter, Ollama) · pytest · Docker
 
+## Provedores de LLM
+Escolhidos por `LLM_PROVIDER` no `.env`: `fake` (padrão, sem rede e sem custo, usado nos testes), `openai` (qualquer endpoint compatível via `LLM_BASE_URL`: OpenAI, OpenRouter, Ollama) ou `azure` (Azure OpenAI; `LLM_MODEL`/`EMBEDDING_MODEL` são os nomes dos deployments).
+
+### Smoke test do provedor
+```bash
+python scripts/smoke_provider.py
+```
+Faz uma geração e um embedding com o provedor do `.env` e imprime texto, uso de tokens, dimensão e latência. Exige um `.env` real; com `openai`/`azure` faz chamadas pagas — **não executar sem autorização do proprietário**.
+
 ## Status
 Em construção. Veja `docs/CURRENT_STATE.md`.
