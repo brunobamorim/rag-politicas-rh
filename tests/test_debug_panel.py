@@ -1,0 +1,111 @@
+"""Testes do painel de debug "Como cheguei nesta resposta" (FakeProvider, sem rede)."""
+
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from rag_rh.api.main import create_app
+from rag_rh.config import Settings
+from rag_rh.ingest import chunk_all
+from rag_rh.providers import FakeEmbeddingProvider, FakeLLMProvider
+from rag_rh.rag import SYSTEM_PROMPT, RAGPipeline
+from rag_rh.store import ChromaStore
+
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+QUESTION = "Em quantas partes posso dividir minhas férias?"
+DEBUG_KEYS = {"params", "all_chunks", "prompt", "timings_ms", "score_note"}
+
+
+@pytest.fixture(scope="module")
+def store(tmp_path_factory: pytest.TempPathFactory) -> ChromaStore:
+    """Store temporário preenchido com chunk_all das 6 políticas."""
+    store = ChromaStore(persist_dir=tmp_path_factory.mktemp("chroma"))
+    store.index_chunks(chunk_all(DATA_DIR, 800, 100), FakeEmbeddingProvider())
+    return store
+
+
+def make_pipeline(store: ChromaStore, **overrides: object) -> RAGPipeline:
+    """Pipeline fake com config isolada do .env."""
+    config = Settings(_env_file=None, llm_provider="fake", **overrides)
+    return RAGPipeline(
+        store=store, llm=FakeLLMProvider(), embedder=FakeEmbeddingProvider(), config=config
+    )
+
+
+def test_ask_debug_has_all_fields(store: ChromaStore) -> None:
+    """debug=True devolve params, all_chunks, prompt, timings_ms e score_note."""
+    result = make_pipeline(store, min_score=0.0, top_k=4).ask(QUESTION, debug=True)
+    debug = result["debug"]
+    assert set(debug) == DEBUG_KEYS
+    assert debug["params"]["top_k"] == 4 and debug["params"]["chunk_size"] == 800
+    assert {"model", "embedding_model", "chunk_overlap", "min_score"} <= set(debug["params"])
+    assert len(debug["all_chunks"]) == 4
+    assert debug["prompt"]["system"] == SYSTEM_PROMPT
+    assert QUESTION in debug["prompt"]["user"]
+    assert set(debug["timings_ms"]) == {"embedding", "search", "generation"}
+    assert "cosseno" in debug["score_note"]
+
+
+def test_all_chunks_marks_passed_and_discarded(store: ChromaStore) -> None:
+    """all_chunks traz os descartados pelo min_score com passed=False."""
+    scores = [
+        c["score"]
+        for c in make_pipeline(store, min_score=0.0).ask(QUESTION, debug=True)["debug"][
+            "all_chunks"
+        ]
+    ]
+    threshold = (max(scores) + min(scores)) / 2
+    result = make_pipeline(store, min_score=threshold).ask(QUESTION, debug=True)
+    chunks = result["debug"]["all_chunks"]
+    assert {c["passed"] for c in chunks} == {True, False}
+    assert all(c["passed"] == (c["score"] >= threshold) for c in chunks)
+    assert len(result["sources"]) == sum(c["passed"] for c in chunks)
+    assert all(len(c["excerpt"]) <= 200 for c in chunks)
+
+
+def test_refused_debug_has_empty_prompt_and_zero_generation(store: ChromaStore) -> None:
+    """Recusa: prompt vazio, generation 0 e todos os trechos com passed=False."""
+    debug = make_pipeline(store, min_score=1.0).ask(QUESTION, debug=True)["debug"]
+    assert debug["prompt"] == {}
+    assert debug["timings_ms"]["generation"] == 0
+    assert debug["all_chunks"] and not any(c["passed"] for c in debug["all_chunks"])
+
+
+def test_ask_without_debug_has_no_debug_key(store: ChromaStore) -> None:
+    """Sem debug o retorno é o contrato de antes."""
+    result = make_pipeline(store, min_score=0.0).ask(QUESTION)
+    assert set(result) == {"answer", "refused", "sources", "latency_ms", "tokens"}
+
+
+@pytest.fixture
+def client(tmp_path: Path) -> Iterator[TestClient]:
+    """API fake com índice ingerido."""
+    settings = Settings(
+        _env_file=None,
+        llm_provider="fake",
+        chroma_dir=str(tmp_path / "chroma"),
+        data_dir=str(DATA_DIR),
+        min_score=0.0,
+    )
+    with TestClient(create_app(settings)) as c:
+        c.post("/ingest")
+        yield c
+
+
+def test_api_ask_with_debug(client: TestClient) -> None:
+    """POST /ask com debug=true → 200 com o objeto debug serializado."""
+    response = client.post("/ask", json={"question": QUESTION, "debug": True})
+    assert response.status_code == 200
+    debug = response.json()["debug"]
+    assert set(debug) == DEBUG_KEYS
+    assert "temperature" in debug["params"]
+    assert all(isinstance(c["passed"], bool) for c in debug["all_chunks"])
+
+
+def test_api_ask_without_debug(client: TestClient) -> None:
+    """POST /ask sem debug → resposta normal, sem o campo."""
+    response = client.post("/ask", json={"question": QUESTION})
+    assert response.status_code == 200
+    assert "debug" not in response.json()
