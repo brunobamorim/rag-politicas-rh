@@ -48,7 +48,13 @@ class ChromaStore(VectorStore):
             embeddings=vectors,
             documents=[c.text for c in chunks],
             metadatas=[
-                {"doc": c.doc, "section": c.section, "position": c.position} for c in chunks
+                {
+                    "doc": c.doc,
+                    "section": c.section,
+                    "position": c.position,
+                    "embed_text": c.embed_text,
+                }
+                for c in chunks
             ],
         )
 
@@ -77,6 +83,7 @@ class ChromaStore(VectorStore):
                 section=str(meta["section"]),
                 position=int(meta["position"]),
                 text=text,
+                embed_text=str(meta.get("embed_text", text)),
             )
             hits.append((chunk, distance_to_score(distance)))
         return hits

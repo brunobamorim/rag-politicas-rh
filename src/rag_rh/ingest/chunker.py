@@ -14,6 +14,13 @@ class Chunk:
     section: str
     position: int
     text: str
+    embed_text: str
+
+
+def make_embed_text(doc: str, section: str, text: str) -> str:
+    """Texto usado no embedding: nome legível do doc, seção e trecho."""
+    title = doc.replace(".md", "").replace("-", " ").title()
+    return f"{title} — {section}\n{text}"
 
 
 def make_chunk_id(doc: str, section: str, text: str) -> str:
@@ -65,7 +72,7 @@ def split_by_size(text: str, chunk_size: int, chunk_overlap: int) -> list[str]:
 
 def chunk_document(path: Path, chunk_size: int, chunk_overlap: int) -> list[Chunk]:
     """Gera os chunks de um arquivo `.md` (uma seção `##` por chunk, subdividida se grande)."""
-    doc = path.stem
+    doc = path.name
     chunks: list[Chunk] = []
     for section, body in split_sections(path.read_text(encoding="utf-8")):
         for piece in split_by_size(body, chunk_size, chunk_overlap):
@@ -79,6 +86,7 @@ def chunk_document(path: Path, chunk_size: int, chunk_overlap: int) -> list[Chun
                     section=section,
                     position=len(chunks),
                     text=text,
+                    embed_text=make_embed_text(doc, section, text),
                 )
             )
     return chunks

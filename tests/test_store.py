@@ -18,10 +18,12 @@ class CountingEmbedder(EmbeddingProvider):
     def __init__(self) -> None:
         self.inner = FakeEmbeddingProvider()
         self.batch_sizes: list[int] = []
+        self.received: list[str] = []
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         """Registra o lote e delega ao fake."""
         self.batch_sizes.append(len(texts))
+        self.received.extend(texts)
         return self.inner.embed(texts)
 
 
@@ -36,7 +38,7 @@ def indexed_store(tmp_path: Path) -> ChromaStore:
 def test_upsert_twice_does_not_duplicate(tmp_path: Path) -> None:
     """Dois upserts dos mesmos chunks mantêm o count()."""
     chunks = chunk_all(DATA_DIR, 800, 100)
-    vectors = FakeEmbeddingProvider().embed([c.text for c in chunks])
+    vectors = FakeEmbeddingProvider().embed([c.embed_text for c in chunks])
     store = ChromaStore(persist_dir=tmp_path / "chroma")
 
     store.upsert(chunks, vectors)
@@ -53,7 +55,7 @@ def test_query_ferias_in_top3(indexed_store: ChromaStore) -> None:
     hits = indexed_store.query(vector, top_k=3)
 
     assert len(hits) == 3
-    assert "ferias" in [chunk.doc for chunk, _ in hits]
+    assert "ferias.md" in [chunk.doc for chunk, _ in hits]
     scores = [score for _, score in hits]
     assert all(0.0 <= s <= 1.0 for s in scores)
     assert scores == sorted(scores, reverse=True)
@@ -65,7 +67,7 @@ def test_query_returns_full_chunk_and_persists(tmp_path: Path) -> None:
     ChromaStore(persist_dir=tmp_path / "chroma").index_chunks(chunks, FakeEmbeddingProvider())
 
     reopened = ChromaStore(persist_dir=tmp_path / "chroma")
-    vector = FakeEmbeddingProvider().embed([chunks[0].text])[0]
+    vector = FakeEmbeddingProvider().embed([chunks[0].embed_text])[0]
     (best, score), *_ = reopened.query(vector, top_k=1)
 
     assert reopened.count() == len(chunks)
@@ -82,7 +84,14 @@ def test_query_on_empty_store(tmp_path: Path) -> None:
 def test_index_chunks_embeds_in_batches_of_100(tmp_path: Path) -> None:
     """index_chunks chama embed() em lotes de no máximo 100 textos."""
     chunks = [
-        Chunk(id=f"id-{i}", doc="sintetico", section="s", position=i, text=f"texto {i}")
+        Chunk(
+            id=f"id-{i}",
+            doc="sintetico.md",
+            section="s",
+            position=i,
+            text=f"texto {i}",
+            embed_text=f"Sintetico — s\ntexto {i}",
+        )
         for i in range(270)
     ]
     embedder = CountingEmbedder()
@@ -91,6 +100,7 @@ def test_index_chunks_embeds_in_batches_of_100(tmp_path: Path) -> None:
     store.index_chunks(chunks, embedder)
 
     assert embedder.batch_sizes == [100, 100, 70]
+    assert embedder.received[0] == "Sintetico — s\ntexto 0"
     assert store.count() == 270
 
 

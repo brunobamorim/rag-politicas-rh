@@ -38,6 +38,6 @@ class VectorStore(ABC):
     def index_chunks(
         self, chunks: list[Chunk], embedder: EmbeddingProvider, batch_size: int = EMBED_BATCH_SIZE
     ) -> None:
-        """Gera os embeddings em lotes de até `batch_size` e faz o upsert."""
-        vectors = embed_in_batches(embedder, [c.text for c in chunks], batch_size)
+        """Gera os embeddings de `embed_text` em lotes de até `batch_size` e faz o upsert."""
+        vectors = embed_in_batches(embedder, [c.embed_text for c in chunks], batch_size)
         self.upsert(chunks, vectors)
