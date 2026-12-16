@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     azure_openai_endpoint: str = ""
     azure_openai_api_version: str = ""
 
+    # Dados (políticas em `<data_dir>/policies/*.md`)
+    data_dir: str = "./data"
+
     # Busca
     vector_store: str = "chroma"
     chroma_dir: str = "./chroma_data"
