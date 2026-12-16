@@ -1,7 +1,7 @@
 # Estado atual
 
 - Branch: issue-8-evals (PR "feat: #8 Evals" aberto, aguardando revisão)
-- Último commit na main: docs: D6 atualizada — Ollama local qwen2.5 + nomic-embed-text (ad09785)
+- Último commit na main: chore: CURRENT_STATE — eval 7b pendente, PR #22 chat web aberto (416d8b9)
 - Issues concluídas: #1 #2 #3 #4 #5 #6 #7
 - Issue #8 (Evals): `python -m rag_rh.evals.run [--provider fake|real] [--model M]`; testes com fake; 100 passed nesta branch
   - qwen2.5:3b (8m40s): hit@3 1.0 · citation_ok 0.95 · juiz 4.0 · refuse_ok 0.91 · p95 20,2s → `reports/eval-2026-12-16-qwen2.5-3b.md`
