@@ -1,6 +1,5 @@
 """Testes do painel de debug "Como cheguei nesta resposta" (FakeProvider, sem rede)."""
 
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -79,24 +78,29 @@ def test_ask_without_debug_has_no_debug_key(store: ChromaStore) -> None:
     assert set(result) == {"answer", "refused", "sources", "latency_ms", "tokens"}
 
 
-@pytest.fixture
-def client(tmp_path: Path) -> Iterator[TestClient]:
-    """API fake com índice ingerido."""
+def make_client(tmp_path: Path, debug_enabled: bool) -> TestClient:
+    """API fake (índice ainda vazio) com DEBUG_ENABLED configurável."""
     settings = Settings(
         _env_file=None,
         llm_provider="fake",
         chroma_dir=str(tmp_path / "chroma"),
         data_dir=str(DATA_DIR),
         min_score=0.0,
+        debug_enabled=debug_enabled,
     )
-    with TestClient(create_app(settings)) as c:
-        c.post("/ingest")
-        yield c
+    return TestClient(create_app(settings))
 
 
-def test_api_ask_with_debug(client: TestClient) -> None:
-    """POST /ask com debug=true → 200 com o objeto debug serializado."""
-    response = client.post("/ask", json={"question": QUESTION, "debug": True})
+def test_settings_debug_disabled_by_default() -> None:
+    """DEBUG_ENABLED é false por padrão."""
+    assert Settings(_env_file=None).debug_enabled is False
+
+
+def test_api_debug_enabled_and_requested(tmp_path: Path) -> None:
+    """debug_enabled=True + debug=true → 200 com o objeto debug serializado."""
+    with make_client(tmp_path, debug_enabled=True) as client:
+        client.post("/ingest")
+        response = client.post("/ask", json={"question": QUESTION, "debug": True})
     assert response.status_code == 200
     debug = response.json()["debug"]
     assert set(debug) == DEBUG_KEYS
@@ -104,8 +108,30 @@ def test_api_ask_with_debug(client: TestClient) -> None:
     assert all(isinstance(c["passed"], bool) for c in debug["all_chunks"])
 
 
-def test_api_ask_without_debug(client: TestClient) -> None:
-    """POST /ask sem debug → resposta normal, sem o campo."""
-    response = client.post("/ask", json={"question": QUESTION})
+def test_api_debug_disabled_ignores_request(tmp_path: Path) -> None:
+    """debug_enabled=False + debug=true → campo ignorado, sem debug na resposta."""
+    with make_client(tmp_path, debug_enabled=False) as client:
+        client.post("/ingest")
+        response = client.post("/ask", json={"question": QUESTION, "debug": True})
+    assert response.status_code == 200
+    body = response.json()
+    assert "debug" not in body
+    assert set(body) == {"answer", "refused", "sources", "latency_ms", "tokens"}
+
+
+def test_api_debug_enabled_but_not_requested(tmp_path: Path) -> None:
+    """debug_enabled=True sem debug no body → resposta normal, sem o campo."""
+    with make_client(tmp_path, debug_enabled=True) as client:
+        client.post("/ingest")
+        response = client.post("/ask", json={"question": QUESTION})
     assert response.status_code == 200
     assert "debug" not in response.json()
+
+
+def test_chat_page_has_debug_checkbox_unchecked(tmp_path: Path) -> None:
+    """A tela tem o checkbox de debug, desmarcado por padrão."""
+    with make_client(tmp_path, debug_enabled=False) as client:
+        html = client.get("/").text
+    assert 'id="debug-toggle"' in html
+    tag = html[html.index('<input type="checkbox" id="debug-toggle"') :].split(">", 1)[0]
+    assert "checked" not in tag
