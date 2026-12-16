@@ -4,6 +4,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -55,6 +56,7 @@ class AskRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     question: str = Field(min_length=1)
+    debug: bool = False
 
 
 class Source(BaseModel):
@@ -81,6 +83,7 @@ class AskResponse(BaseModel):
     sources: list[Source]
     latency_ms: int
     tokens: Tokens
+    debug: dict[str, Any] | None = None
 
 
 class IngestResponse(BaseModel):
@@ -149,7 +152,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         state.store.index_chunks(chunks, state.embedder)
         return IngestResponse(chunks=len(chunks))
 
-    @app.post("/ask", response_model=AskResponse)
+    @app.post("/ask", response_model=AskResponse, response_model_exclude_none=True)
     def ask(body: AskRequest, request: Request) -> AskResponse | JSONResponse:
         """Guardrails, resposta com fontes e log.
 
@@ -183,7 +186,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         state = request.app.state
         if state.store.count() == 0:
             raise HTTPException(status_code=503, detail="Índice vazio: execute POST /ingest antes.")
-        result = AskResponse.model_validate(state.pipeline.ask(body.question))
+        answer = (
+            state.pipeline.ask(body.question, debug=True)
+            if body.debug
+            else state.pipeline.ask(body.question)
+        )
+        result = AskResponse.model_validate(answer)
         log_ask(body.question, result.refused, result.latency_ms, result.tokens.model_dump())
         return result
 
