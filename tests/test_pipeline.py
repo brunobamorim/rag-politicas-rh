@@ -1,0 +1,106 @@
+"""Testes do pipeline RAG (FakeProvider + Chroma em tmp_path, sem rede)."""
+
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from rag_rh.config import Settings
+from rag_rh.ingest import chunk_all
+from rag_rh.providers import FakeEmbeddingProvider, FakeLLMProvider
+from rag_rh.rag import SYSTEM_PROMPT, RAGPipeline
+from rag_rh.store import ChromaStore
+
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+IN_SCOPE = "Em quantas partes posso dividir minhas férias?"
+OUT_OF_SCOPE = "Quem ganhou a Copa?"
+
+
+@pytest.fixture(scope="module")
+def store(tmp_path_factory: pytest.TempPathFactory) -> ChromaStore:
+    """Store temporário com as 6 políticas indexadas."""
+    store = ChromaStore(persist_dir=tmp_path_factory.mktemp("chroma"))
+    store.index_chunks(chunk_all(DATA_DIR, 800, 100), FakeEmbeddingProvider())
+    return store
+
+
+def make_pipeline(store: ChromaStore, llm: object, **overrides: object) -> RAGPipeline:
+    """Pipeline com config isolada do .env."""
+    config = Settings(_env_file=None, llm_provider="fake", **overrides)
+    return RAGPipeline(store=store, llm=llm, embedder=FakeEmbeddingProvider(), config=config)
+
+
+def spy_llm() -> MagicMock:
+    """Mock que delega ao FakeLLMProvider e registra as chamadas."""
+    return MagicMock(wraps=FakeLLMProvider())
+
+
+def test_prompt_contains_retrieved_excerpts(store: ChromaStore) -> None:
+    """O prompt enviado ao LLM contém instruções, trechos recuperados e a pergunta."""
+    llm = spy_llm()
+    result = make_pipeline(store, llm, min_score=0.0).ask(IN_SCOPE)
+
+    llm.generate.assert_called_once()
+    messages = llm.generate.call_args.args[0]
+    assert messages[0] == {"role": "system", "content": SYSTEM_PROMPT}
+    prompt = "\n".join(m["content"] for m in messages)
+    assert IN_SCOPE in prompt
+    assert result["sources"]
+    for source in result["sources"]:
+        assert source["excerpt"] in prompt
+        assert f"[{source['doc']} § {source['section']}]" in prompt
+
+
+def test_system_prompt_rules() -> None:
+    """Prompt de sistema traz as regras pedidas em português."""
+    assert "Responda SOMENTE com base nos trechos abaixo." in SYSTEM_PROMPT
+    assert "[doc § seção]" in SYSTEM_PROMPT
+    assert "não consta nas políticas" in SYSTEM_PROMPT
+
+
+def test_answer_follows_contract(store: ChromaStore) -> None:
+    """Resposta segue o contrato: sources com doc/section/excerpt/score, latência e tokens."""
+    result = make_pipeline(store, FakeLLMProvider(), min_score=0.0, top_k=4).ask(IN_SCOPE)
+
+    assert set(result) == {"answer", "refused", "sources", "latency_ms", "tokens"}
+    assert result["refused"] is False
+    assert result["answer"]
+    assert 0 < len(result["sources"]) <= 4
+    assert "ferias.md" in {s["doc"] for s in result["sources"]}
+    for source in result["sources"]:
+        assert set(source) == {"doc", "section", "excerpt", "score"}
+        assert source["doc"].endswith(".md") and source["section"] and source["excerpt"]
+        assert 0.0 <= source["score"] <= 1.0
+    assert isinstance(result["latency_ms"], int) and result["latency_ms"] >= 0
+    assert set(result["tokens"]) == {"prompt", "completion"}
+    assert result["tokens"]["prompt"] > 0 and result["tokens"]["completion"] > 0
+
+
+def test_sources_respect_min_score(store: ChromaStore) -> None:
+    """Só entram fontes com score >= MIN_SCORE."""
+    result = make_pipeline(store, FakeLLMProvider(), min_score=0.3, top_k=4).ask(
+        "Qual o valor do auxílio-creche?"
+    )
+    assert result["sources"]
+    assert all(s["score"] >= 0.3 for s in result["sources"])
+
+
+def test_out_of_scope_with_min_score_1_refuses_without_llm(store: ChromaStore) -> None:
+    """MIN_SCORE=1.0: nenhum trecho passa, refused=True e o LLM não é chamado."""
+    llm = spy_llm()
+    result = make_pipeline(store, llm, min_score=1.0).ask(OUT_OF_SCOPE)
+
+    llm.generate.assert_not_called()
+    assert result["refused"] is True
+    assert result["answer"] == ""
+    assert result["sources"] == []
+    assert result["tokens"] == {"prompt": 0, "completion": 0}
+
+
+def test_copa_question_refused_with_default_min_score(store: ChromaStore) -> None:
+    """Com o MIN_SCORE padrão (0.35), 'Quem ganhou a Copa?' é recusada sem chamar o LLM."""
+    llm = spy_llm()
+    result = make_pipeline(store, llm).ask(OUT_OF_SCOPE)
+
+    llm.generate.assert_not_called()
+    assert result["refused"] is True
