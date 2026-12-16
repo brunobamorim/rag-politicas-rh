@@ -1,11 +1,10 @@
 # Estado atual
 
-- Branch: issue-12-chat-web (PR aberto, aguardando revisão; trabalho paralelo à issue-8-evals)
-- Último commit na main: docs: D6 atualizada — Ollama local qwen2.5 + nomic-embed-text (ad09785)
+- Branch: issue-13-debug-panel (criada a partir de issue-12-chat-web; PR aberto, aguardando revisão)
+- Último commit na main: chore: CURRENT_STATE — eval 7b pendente, PR #22 chat web aberto (416d8b9)
 - Issues concluídas: #1 #2 #3 #4 #5 #6 #7
-- Testes: 92 passed (nesta branch; LLM_PROVIDER=fake)
-- Issue atual: #12 (GitHub #21) — Tela de chat web: `GET /` serve `src/rag_rh/api/static/index.html`, `/static` montado; HTML+CSS+JS puro (pergunta, fontes em cards, aviso amarelo de recusa com `reason`, latência/tokens, botão Reindexar)
-- Em paralelo: #8 — Evals na branch `issue-8-evals` (D6 aprovada: Ollama local qwen2.5:3b/7b + nomic-embed-text)
-- Pendente #12: teste funcional (uvicorn + Ollama, perguntas "Posso vender minhas férias?" e "Quem ganhou a Copa?") e screenshot no PR — aguarda término dos evals da #8
-- Pendente técnico: answer="" na recusa diverge do RF4; MIN_SCORE 0.35 baixo para nomic-embed-text (perguntas fora do escopo pontuam ~0.6) — calibrar com os resultados da #8
-- Próxima ação: após os evals, rodar o teste funcional da #12 e anexar screenshot ao PR
+- PRs abertos: #22 (#12 chat web), #24 (#8 evals), PR da #13 (painel debug; contém os commits da #12 — revisar/mergear #22 antes)
+- Issue atual: #13 (GitHub #23) — `POST /ask {"debug": true}` devolve `debug` (params, all_chunks com passed, prompt, timings_ms, score_note); a tela envia sempre debug=true e mostra o painel recolhível "Como cheguei nesta resposta"
+- Testes: 98 passed nesta branch (LLM_PROVIDER=fake)
+- Pendente: teste funcional da #12/#13 com uvicorn + Ollama e screenshots; decisão de MIN_SCORE/juiz da #8 (proposta no PR #24); realinhar a main local com a origin/main (3 commits da #8 caíram nela por engano, já copiados para issue-8-evals; não enviados)
+- Próxima ação: proprietário revisar #22, #24 e o PR da #13; autorizar o teste funcional com Ollama
