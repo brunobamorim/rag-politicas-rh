@@ -12,7 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from rag_rh.config import Settings, get_settings
-from rag_rh.guardrails import get_api_logger, mask_pii, validate_question
+from rag_rh.guardrails import (
+    INJECTION_MESSAGE,
+    INJECTION_REASON,
+    get_api_logger,
+    is_injection,
+    mask_pii,
+    validate_question,
+)
 from rag_rh.ingest import chunk_all
 from rag_rh.providers import get_providers
 from rag_rh.rag import RAGPipeline
@@ -26,7 +33,7 @@ def log_ask(
     refused: bool,
     latency_ms: int,
     tokens: dict[str, int],
-    blocked: str | None = None,
+    reason: str | None = None,
 ) -> None:
     """Registra a chamada de /ask em JSON, com a pergunta mascarada (sem PII)."""
     payload: dict[str, object] = {
@@ -35,8 +42,8 @@ def log_ask(
         "latency_ms": latency_ms,
         "tokens": tokens,
     }
-    if blocked:
-        payload["blocked"] = blocked
+    if reason:
+        payload["reason"] = reason
     logger.info("ask", extra={"payload": payload})
 
 
@@ -135,16 +142,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return IngestResponse(chunks=len(chunks))
 
     @app.post("/ask", response_model=AskResponse)
-    def ask(body: AskRequest, request: Request) -> AskResponse:
-        """Valida a pergunta (guardrails), responde com fontes e loga; 503 se índice vazio."""
+    def ask(body: AskRequest, request: Request) -> AskResponse | JSONResponse:
+        """Guardrails, resposta com fontes e log.
+
+        422: pergunta vazia ou longa. Injection: 200 com refused=True e
+        reason="prompt_injection", sem chamar o pipeline. 503: índice vazio.
+        """
         start = time.perf_counter()
+        zero = {"prompt": 0, "completion": 0}
         try:
             validate_question(body.question)
-        except HTTPException as exc:
+        except HTTPException:
             elapsed = round((time.perf_counter() - start) * 1000)
-            zero = {"prompt": 0, "completion": 0}
-            log_ask(body.question, True, elapsed, zero, blocked=str(exc.detail))
+            log_ask(body.question, True, elapsed, zero, reason="invalid_question")
             raise
+
+        if is_injection(body.question):
+            elapsed = round((time.perf_counter() - start) * 1000)
+            log_ask(body.question, True, elapsed, zero, reason=INJECTION_REASON)
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "answer": INJECTION_MESSAGE,
+                    "refused": True,
+                    "reason": INJECTION_REASON,
+                    "sources": [],
+                    "latency_ms": elapsed,
+                    "tokens": zero,
+                },
+            )
 
         state = request.app.state
         if state.store.count() == 0:
