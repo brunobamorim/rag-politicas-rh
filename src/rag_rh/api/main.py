@@ -1,6 +1,6 @@
 """Aplicação FastAPI: /health, /ingest e /ask."""
 
-import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,12 +12,32 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from rag_rh.config import Settings, get_settings
+from rag_rh.guardrails import get_api_logger, mask_pii, validate_question
 from rag_rh.ingest import chunk_all
 from rag_rh.providers import get_providers
 from rag_rh.rag import RAGPipeline
 from rag_rh.store import ChromaStore
 
-logger = logging.getLogger(__name__)
+logger = get_api_logger()
+
+
+def log_ask(
+    question: str,
+    refused: bool,
+    latency_ms: int,
+    tokens: dict[str, int],
+    blocked: str | None = None,
+) -> None:
+    """Registra a chamada de /ask em JSON, com a pergunta mascarada (sem PII)."""
+    payload: dict[str, object] = {
+        "question_masked": mask_pii(question),
+        "refused": refused,
+        "latency_ms": latency_ms,
+        "tokens": tokens,
+    }
+    if blocked:
+        payload["blocked"] = blocked
+    logger.info("ask", extra={"payload": payload})
 
 
 class AskRequest(BaseModel):
@@ -116,11 +136,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/ask", response_model=AskResponse)
     def ask(body: AskRequest, request: Request) -> AskResponse:
-        """Responde a pergunta com fontes; 503 se o índice estiver vazio."""
+        """Valida a pergunta (guardrails), responde com fontes e loga; 503 se índice vazio."""
+        start = time.perf_counter()
+        try:
+            validate_question(body.question)
+        except HTTPException as exc:
+            elapsed = round((time.perf_counter() - start) * 1000)
+            zero = {"prompt": 0, "completion": 0}
+            log_ask(body.question, True, elapsed, zero, blocked=str(exc.detail))
+            raise
+
         state = request.app.state
         if state.store.count() == 0:
             raise HTTPException(status_code=503, detail="Índice vazio: execute POST /ingest antes.")
-        return AskResponse.model_validate(state.pipeline.ask(body.question))
+        result = AskResponse.model_validate(state.pipeline.ask(body.question))
+        log_ask(body.question, result.refused, result.latency_ms, result.tokens.model_dump())
+        return result
 
     return app
 
