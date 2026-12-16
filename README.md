@@ -24,5 +24,37 @@ python scripts/smoke_provider.py
 ```
 Faz uma geração e um embedding com o provedor do `.env` e imprime texto, uso de tokens, dimensão e latência. Exige um `.env` real; com `openai`/`azure` faz chamadas pagas — **não executar sem autorização do proprietário**.
 
+## Rodando a API localmente (sem custo)
+```bash
+uv venv --python 3.12 .venv && uv pip install -e ".[dev]"
+cp .env.example .env          # LLM_PROVIDER=fake: sem rede, sem chave
+uvicorn rag_rh.api.main:app --port 8000
+```
+
+```bash
+# Status e quantidade de chunks indexados
+curl -s localhost:8000/health
+# {"status":"ok","chunks":0}
+
+# Indexa data/policies/*.md (idempotente)
+curl -s -X POST localhost:8000/ingest
+# {"chunks":30}
+
+# Pergunta
+curl -s -X POST localhost:8000/ask \
+  -H "Content-Type: application/json" \
+  -d '{"question": "Qual o valor do auxílio-creche?"}'
+# Saída real com LLM_PROVIDER=fake (o fake só ecoa os trechos; a busca por hashing é grosseira):
+# {"answer":"[fake] Resposta baseada nos trechos recebidos:\n[1] \"Trechos:\n[beneficios.md § Previdência privada]\n...",
+#  "refused":false,
+#  "sources":[{"doc":"beneficios.md","section":"Previdência privada","excerpt":"A empresa contribui ...","score":0.4082},
+#             {"doc":"ferias.md","section":"Abono pecuniário","excerpt":"O colaborador pode vender ...","score":0.378}],
+#  "latency_ms":8,"tokens":{"prompt":95,"completion":40}}
+```
+
+Erros: `422` para corpo inválido, `503` se `/ask` for chamado antes de `/ingest`, `500` genérico sem stack trace.
+No Git Bash do Windows, acentos passados direto no `-d` podem sair fora de UTF-8 (resposta 400); grave o JSON num arquivo UTF-8 e use `--data-binary @pergunta.json`.
+Com o provedor `fake`, os scores ficam baixos e muitas perguntas são recusadas com o `MIN_SCORE=0.35` padrão; para explorar localmente use `MIN_SCORE=0` no `.env`.
+
 ## Status
 Em construção. Veja `docs/CURRENT_STATE.md`.
