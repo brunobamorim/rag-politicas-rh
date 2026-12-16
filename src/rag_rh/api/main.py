@@ -7,7 +7,8 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -26,6 +27,7 @@ from rag_rh.rag import RAGPipeline
 from rag_rh.store import ChromaStore
 
 logger = get_api_logger()
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 def log_ask(
@@ -109,6 +111,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         yield
 
     app = FastAPI(title="RAG Políticas de RH", lifespan=lifespan)
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -126,6 +129,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def unexpected_error(_: Request, exc: Exception) -> JSONResponse:
         logger.exception("Erro não tratado: %s", type(exc).__name__)
         return JSONResponse(status_code=500, content={"detail": "Erro interno"})
+
+    @app.get("/", include_in_schema=False)
+    def chat_page() -> FileResponse:
+        """Tela de chat (HTML + JS puro) que usa /ask e /ingest."""
+        return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
 
     @app.get("/health", response_model=HealthResponse)
     def health(request: Request) -> HealthResponse:
