@@ -31,6 +31,8 @@ cp .env.example .env          # LLM_PROVIDER=fake: sem rede, sem chave
 uvicorn rag_rh.api.main:app --port 8000
 ```
 
+Tela de chat: abra `http://localhost:8000/` (HTML + JS puro servido pela própria API; usa `/ask` e `/ingest`).
+
 ```bash
 # Status e quantidade de chunks indexados
 curl -s localhost:8000/health
