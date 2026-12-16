@@ -186,9 +186,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         state = request.app.state
         if state.store.count() == 0:
             raise HTTPException(status_code=503, detail="Índice vazio: execute POST /ingest antes.")
+        debug = body.debug and state.config.debug_enabled
         answer = (
             state.pipeline.ask(body.question, debug=True)
-            if body.debug
+            if debug
             else state.pipeline.ask(body.question)
         )
         result = AskResponse.model_validate(answer)
