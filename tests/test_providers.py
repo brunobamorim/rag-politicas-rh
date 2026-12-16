@@ -1,6 +1,8 @@
 """Testes dos provedores (só fakes e construção de clientes, sem rede)."""
 
 import math
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -72,6 +74,22 @@ def test_factory_fake_by_default() -> None:
     llm, emb = get_providers(Settings(_env_file=None, llm_provider="fake"))
     assert isinstance(llm, FakeLLMProvider)
     assert isinstance(emb, FakeEmbeddingProvider)
+
+
+def test_openai_compat_generate_usage_none() -> None:
+    """generate() não quebra quando response.usage é None (Ollama / streaming)."""
+    fake_response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="resposta ok"))],
+        usage=None,
+    )
+    client = MagicMock()
+    client.chat.completions.create.return_value = fake_response
+
+    provider = OpenAICompatLLMProvider(client=client, model="modelo-x")
+    text, usage = provider.generate([{"role": "user", "content": "oi"}])
+
+    assert text == "resposta ok"
+    assert usage == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 
 @pytest.mark.parametrize(
