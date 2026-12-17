@@ -11,8 +11,13 @@ class LLMProvider(ABC):
     """Gera texto a partir de mensagens no formato chat (role/content)."""
 
     @abstractmethod
-    def generate(self, messages: list[Message]) -> tuple[str, Usage]:
-        """Devolve (texto, uso_tokens) com prompt_tokens, completion_tokens e total_tokens."""
+    def generate(
+        self, messages: list[Message], temperature: float | None = None
+    ) -> tuple[str, Usage]:
+        """Devolve (texto, uso_tokens) com prompt_tokens, completion_tokens e total_tokens.
+
+        `temperature=None` usa o padrão do provedor.
+        """
 
 
 class EmbeddingProvider(ABC):
