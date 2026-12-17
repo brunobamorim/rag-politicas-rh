@@ -31,6 +31,8 @@ cp .env.example .env          # LLM_PROVIDER=fake: sem rede, sem chave
 uvicorn rag_rh.api.main:app --port 8000
 ```
 
+Tela de chat: abra `http://localhost:8000/` (HTML + JS puro servido pela própria API; usa `/ask` e `/ingest`).
+
 ```bash
 # Status e quantidade de chunks indexados
 curl -s localhost:8000/health
@@ -56,6 +58,14 @@ Erros: `422` para corpo inválido (incluindo pergunta vazia ou com mais de 500 c
 Tentativa de prompt injection não é erro: `200` com `refused: true`, `reason: "prompt_injection"` e `answer: "Pergunta não permitida."`.
 No Git Bash do Windows, acentos passados direto no `-d` podem sair fora de UTF-8 (resposta 400); grave o JSON num arquivo UTF-8 e use `--data-binary @pergunta.json`.
 Com o provedor `fake`, os scores ficam baixos e muitas perguntas são recusadas com o `MIN_SCORE=0.35` padrão; para explorar localmente use `MIN_SCORE=0` no `.env`.
+
+## Evals
+```bash
+python -m rag_rh.evals.run --provider fake                      # valida o código, sem rede
+python -m rag_rh.evals.run --provider real --model qwen2.5:3b   # Ollama local (D6), sem custo
+```
+Ingere as políticas num Chroma temporário, faz as 22 perguntas de `data/evals/questions.jsonl` em sequência (pausa de 1s no modo real; retry de até 3 tentativas com espera de 5s em 429/timeout; erros são registrados e a execução segue) e grava `reports/eval-<data>-<modelo>.md` (versionado) e `.json` (ignorado pelo git).
+Métricas: hit@3, citation_ok (seção esperada citada na resposta), nota LLM-as-judge 1–5 (o próprio modelo avaliado é o juiz), refuse_ok, latência p95, tokens e custo estimado (0 no Ollama local). A pergunta de prompt injection passa pelo mesmo guardrail do `/ask`.
 
 ## Status
 Em construção. Veja `docs/CURRENT_STATE.md`.
