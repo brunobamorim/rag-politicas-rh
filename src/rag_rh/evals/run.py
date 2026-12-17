@@ -253,6 +253,7 @@ def render_markdown(
         f"- chunk_size: {config.chunk_size}",
         f"- chunk_overlap: {config.chunk_overlap}",
         f"- top_k: {config.top_k}",
+        f"- refuse_score: {config.refuse_score}",
         f"- min_score: {config.min_score}",
         f"- model: {model}",
         f"- embedding_model: {config.embedding_model or 'fake'}",
