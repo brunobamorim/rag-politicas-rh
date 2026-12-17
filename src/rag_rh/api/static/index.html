@@ -27,6 +27,7 @@
     }
     textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
     .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+    .toggle { display: inline-flex; align-items: center; gap: 6px; font-weight: 400; font-size: .9rem; margin: 0; cursor: pointer; }
     .hint { color: var(--muted); font-size: .85rem; margin-left: auto; }
     button {
       font: inherit; font-weight: 600; border-radius: 8px; padding: 9px 18px; cursor: pointer;
@@ -53,6 +54,24 @@
     .section { color: var(--accent); font-size: .88rem; margin-top: 2px; }
     .excerpt { color: var(--muted); font-size: .86rem; margin: 6px 0 0; }
     .meta { margin-top: 14px; font-size: .8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .debug { margin-top: 22px; background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 0 16px; }
+    .debug > summary { cursor: pointer; font-weight: 600; padding: 12px 0; }
+    .debug h3 { font-size: .92rem; margin: 14px 0 6px; }
+    .debug table { border-collapse: collapse; font-size: .85rem; font-variant-numeric: tabular-nums; }
+    .debug th, .debug td { text-align: left; padding: 3px 14px 3px 0; border-bottom: 1px solid var(--border); }
+    .debug th { color: var(--muted); font-weight: 500; }
+    .chunks { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+    .chunk { font-size: .85rem; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); }
+    .chunk.passed { background: #e8f6ec; border-color: #9fd4ad; color: #1d5b2c; }
+    .chunk.discarded { background: #f2f3f5; color: #8a9099; text-decoration: line-through; }
+    .chunk .chunk-head { display: flex; justify-content: space-between; gap: 8px; }
+    .debug pre {
+      white-space: pre-wrap; word-break: break-word; font-size: .8rem; background: #f6f7f9;
+      border: 1px solid var(--border); border-radius: 6px; padding: 10px; margin: 6px 0 10px;
+    }
+    .debug details > summary { cursor: pointer; font-size: .88rem; margin-top: 4px; }
+    .refusal-why { font-size: .85rem; background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: 6px; padding: 6px 10px; margin: 0 0 8px; }
+    .score-note { font-style: italic; color: var(--muted); font-size: .82rem; margin: 14px 0; }
     [hidden] { display: none !important; }
     @media (max-width: 520px) {
       main { padding: 16px 12px 32px; }
@@ -76,6 +95,7 @@
     <textarea id="question" maxlength="500" required
               placeholder="Ex.: Posso vender parte das minhas férias?"></textarea>
     <div class="actions">
+      <label class="toggle"><input type="checkbox" id="debug-toggle"> 🔍 Mostrar como cheguei na resposta</label>
       <button type="submit" id="send">Enviar</button>
       <span class="hint">Ctrl + Enter envia</span>
     </div>
@@ -96,6 +116,19 @@
       <h2>Fontes</h2>
       <div id="sources" class="sources"></div>
     </div>
+    <details id="debug" class="debug" hidden>
+      <summary>🔍 Como cheguei nesta resposta</summary>
+      <h3>Parâmetros</h3>
+      <table id="debug-params"></table>
+      <h3>Trechos buscados</h3>
+      <p id="debug-refusal" class="refusal-why" hidden></p>
+      <ul id="debug-chunks" class="chunks"></ul>
+      <h3>Prompt enviado</h3>
+      <div id="debug-prompt"></div>
+      <h3>Tempos</h3>
+      <table id="debug-timings"></table>
+      <p id="debug-note" class="score-note"></p>
+    </details>
   </section>
 </main>
 
@@ -141,6 +174,7 @@
     $("answer").textContent = message;
     $("meta").textContent = "";
     $("sources-block").hidden = true;
+    $("debug").hidden = true;
   }
 
   function renderSource(source) {
@@ -165,6 +199,72 @@
     return card;
   }
 
+  function el(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (className) node.className = className;
+    return node;
+  }
+
+  function tableRows(rows) {
+    return rows.map(([label, value]) => {
+      const tr = document.createElement("tr");
+      tr.append(el("th", label), el("td", value === null || value === undefined || value === "" ? "—" : value));
+      return tr;
+    });
+  }
+
+  function promptBlock(label, text) {
+    const block = document.createElement("details");
+    block.append(el("summary", label), el("pre", text));
+    return block;
+  }
+
+  function refusalReason(debug) {
+    const chunks = debug.all_chunks || [];
+    const minScore = (debug.params || {}).min_score;
+    if (!chunks.length) return "Recusada: a busca não retornou nenhum trecho.";
+    if (chunks.some((c) => c.passed)) return "";
+    const best = Math.max(...chunks.map((c) => Number(c.score)));
+    return `Recusada: nenhum trecho atingiu o min_score ${minScore} (maior score: ${best.toFixed(2)}).`;
+  }
+
+  function renderDebug(debug, refused) {
+    const panel = $("debug");
+    panel.open = false;
+    panel.hidden = !debug;
+    if (!debug) return;
+    const p = debug.params || {};
+    $("debug-params").replaceChildren(...tableRows([
+      ["model", p.model], ["embedding_model", p.embedding_model], ["chunk_size", p.chunk_size],
+      ["overlap", p.chunk_overlap], ["top_k", p.top_k], ["min_score", p.min_score],
+    ]));
+    const chunks = (debug.all_chunks || []).map((c) => {
+      const item = el("li", null, "chunk " + (c.passed ? "passed" : "discarded"));
+      const head = el("div", null, "chunk-head");
+      head.append(el("span", `${c.doc} § ${c.section}`));
+      const score = el(c.passed ? "strong" : "span", Number(c.score).toFixed(2));
+      head.append(score);
+      item.append(head, el("div", c.excerpt));
+      return item;
+    });
+    const why = $("debug-refusal");
+    why.textContent = refused ? refusalReason(debug) : "";
+    why.hidden = !why.textContent;
+    $("debug-chunks").replaceChildren(...(chunks.length ? chunks : [el("li", "Nenhum trecho retornado.")]));
+    const prompt = debug.prompt || {};
+    $("debug-prompt").replaceChildren(
+      ...(prompt.system
+        ? [promptBlock("System", prompt.system), promptBlock("User", prompt.user)]
+        : [el("p", "Nenhum prompt enviado (recusado antes do LLM).", "score-note")])
+    );
+    const t = debug.timings_ms || {};
+    $("debug-timings").replaceChildren(...tableRows([
+      ["embedding", `${t.embedding} ms`], ["busca", `${t.search} ms`], ["geração", `${t.generation} ms`],
+    ]));
+    $("debug-note").textContent = debug.score_note || "";
+  }
+
   function render(data) {
     result.hidden = false;
     answerPanel.className = data.refused ? "panel refused" : "panel";
@@ -180,6 +280,13 @@
     const sources = $("sources");
     sources.replaceChildren(...(data.sources || []).map(renderSource));
     $("sources-block").hidden = !(data.sources && data.sources.length);
+    renderDebug(data.debug, data.refused);  // também na recusa: explica por que foi recusada
+  }
+
+  function buildAskBody(text) {
+    const body = { question: text };
+    if ($("debug-toggle").checked) body.debug = true;
+    return body;
   }
 
   form.addEventListener("submit", async (event) => {
@@ -189,7 +296,7 @@
     send.disabled = true;
     setStatus("Consultando as políticas…");
     try {
-      render(await postJSON("/ask", { question: text }));
+      render(await postJSON("/ask", buildAskBody(text)));
       setStatus("");
     } catch (err) {
       showError(err.message);
