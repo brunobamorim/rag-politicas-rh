@@ -4,7 +4,7 @@
 - RF1 Ingerir os arquivos `.md` de `data/policies/`, dividindo por seção e por tamanho, com metadados (documento, seção, hash).
 - RF2 Reindexar sem duplicar: o mesmo conteúdo gera o mesmo id.
 - RF3 `POST /ask` recebe uma pergunta e devolve resposta, fontes (documento + seção + trecho), latência e tokens.
-- RF4 Quando nenhum trecho passa do `MIN_SCORE`, responder que a informação não consta nas políticas.
+- RF4 Quando o melhor trecho fica abaixo do `REFUSE_SCORE` (ou nenhum trecho passa do `MIN_SCORE`), responder que a informação não consta nas políticas.
 - RF5 `POST /ingest` reindexa; `GET /health` informa status e quantidade de chunks.
 - RF6 Script de evals gera relatório em `reports/` com as métricas definidas em `TEST_PLAN.md`.
 

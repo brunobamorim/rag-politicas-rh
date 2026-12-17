@@ -1,11 +1,15 @@
 # Estado atual
 
-- Branch: issue-12-chat-web (PR aberto, aguardando revisão; trabalho paralelo à issue-8-evals)
-- Último commit na main: docs: D6 atualizada — Ollama local qwen2.5 + nomic-embed-text (ad09785)
-- Issues concluídas: #1 #2 #3 #4 #5 #6 #7
-- Testes: 92 passed (nesta branch; LLM_PROVIDER=fake)
-- Issue atual: #12 (GitHub #21) — Tela de chat web: `GET /` serve `src/rag_rh/api/static/index.html`, `/static` montado; HTML+CSS+JS puro (pergunta, fontes em cards, aviso amarelo de recusa com `reason`, latência/tokens, botão Reindexar)
-- Em paralelo: #8 — Evals na branch `issue-8-evals` (D6 aprovada: Ollama local qwen2.5:3b/7b + nomic-embed-text)
-- Pendente #12: teste funcional (uvicorn + Ollama, perguntas "Posso vender minhas férias?" e "Quem ganhou a Copa?") e screenshot no PR — aguarda término dos evals da #8
-- Pendente técnico: answer="" na recusa diverge do RF4; MIN_SCORE 0.35 baixo para nomic-embed-text (perguntas fora do escopo pontuam ~0.6) — calibrar com os resultados da #8
-- Próxima ação: após os evals, rodar o teste funcional da #12 e anexar screenshot ao PR
+- Branch: issue-8-calibrate (PR "feat: #8 Evals + calibração REFUSE_SCORE=0.68 / MIN_SCORE=0.35" aberto; substitui e fecha o PR #24)
+- Último commit na main: feat: #13 Painel debug — como cheguei nesta resposta (a7995b3)
+- Issues concluídas (na main): #1 #2 #3 #4 #5 #6 #7 #12 #13
+- PRs abertos: este (#8 calibrado), #26 (#9 Docker), #27 (#11 README — foi montado sobre issue-8-evals; precisa ser atualizado para os dois limiares depois que este entrar)
+- Testes: 118 passed nesta branch (LLM_PROVIDER=fake)
+- Issue atual: #8 — Evals + calibração com dois limiares (D6)
+  - `REFUSE_SCORE=0.68`: recusa sem chamar o LLM se o top-1 < 0.68
+  - `MIN_SCORE=0.35`: trechos >= 0.35 entram no prompt/sources
+  - 3b, REFUSE 0.68 + MIN 0.35: hit@3 1.0 · citation 0.9474 · juiz 3.73 · refuse_ok 1.0 · p95 20,9s · 0 respondíveis recusadas → `reports/eval-2026-12-16-qwen2.5-3b-refuse068-min035.md`
+  - Juiz 3b instável: as 6 notas 1 (q03, q07, q09, q16, q18, q19) são respostas corretas
+- Atenção: `reports/eval-2026-12-16-qwen2.5-3b.json` e `...-min068.json` (ignorados pelo git) foram sobrescritos por execuções paralelas às 21:50–21:52; os `.md` versionados são a fonte das colunas antigas
+- Pendentes: critérios do Docker não verificados (Docker não instalado); teste funcional da tela com Ollama + screenshots; temperature=0 e juiz fixo (7b); 7b com os dois limiares; atualizar o PR #27 (README) para REFUSE_SCORE/MIN_SCORE; realinhar a main local com a origin/main (pedir autorização)
+- Próxima ação: Hermes mergear este PR, depois #26 e #27

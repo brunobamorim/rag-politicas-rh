@@ -3,7 +3,7 @@
 ## Unitários (sem rede, FakeProvider)
 - Chunking: quantidade, metadados, overlap, idempotência.
 - Store: upsert sem duplicar, busca devolve o documento certo (embedding fake determinístico).
-- RAG: prompt contém os trechos, citações corretas, recusa abaixo do `MIN_SCORE`.
+- RAG: prompt contém os trechos, citações corretas, recusa com top-1 abaixo do `REFUSE_SCORE`, contexto só com trechos acima do `MIN_SCORE`.
 - Guardrails: tamanho, prompt injection, mascaramento de PII.
 - API: contratos de `/health`, `/ingest`, `/ask` com TestClient.
 
