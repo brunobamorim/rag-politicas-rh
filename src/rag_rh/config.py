@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     chunk_size: int = 800
     chunk_overlap: int = 100
 
+    # Painel de debug do /ask (desligado: o campo `debug` do body é ignorado)
+    debug_enabled: bool = False
+
 
 @lru_cache
 def get_settings() -> Settings:

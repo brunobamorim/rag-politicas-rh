@@ -1,15 +1,11 @@
 # Estado atual
 
-- Branch: issue-8-evals (PR "feat: #8 Evals" aberto, aguardando revisão)
-- Último commit na main: chore: CURRENT_STATE — eval 7b pendente, PR #22 chat web aberto (416d8b9)
+- Branch: issue-12-chat-web (PR aberto, aguardando revisão; trabalho paralelo à issue-8-evals)
+- Último commit na main: docs: D6 atualizada — Ollama local qwen2.5 + nomic-embed-text (ad09785)
 - Issues concluídas: #1 #2 #3 #4 #5 #6 #7
-- Issue #8 (Evals): `python -m rag_rh.evals.run [--provider fake|real] [--model M]`; testes com fake; 100 passed nesta branch
-  - qwen2.5:3b (8m40s): hit@3 1.0 · citation_ok 0.95 · juiz 4.0 · refuse_ok 0.91 · p95 20,2s → `reports/eval-2026-12-16-qwen2.5-3b.md`
-  - qwen2.5:7b (18m13s): hit@3 1.0 · citation_ok 1.0 · juiz 4.45 · refuse_ok 0.91 · p95 67,8s → `reports/eval-2026-12-16-qwen2.5-7b.md`
-  - Abaixo da meta: só recusa (meta 100%). q20 (PLR) e q21 (Copa) têm top-1 0,64/0,61 > MIN_SCORE 0,35, então o pipeline chama o LLM; o LLM responde "Não consta nas políticas" mas `refused=false`
-  - Proposta (decisão do proprietário, NÃO aplicada): MIN_SCORE=0,67 (menor top-1 respondível 0,70; maior top-1 fora do escopo 0,64 — margem estreita); juiz fixo (7b) para comparar modelos; tratar recusa textual do LLM como recusa (resolve também o RF4)
-  - Juiz instável: 3b deu nota 1 a respostas corretas (q05, q18); 7b deu 1 a q04 (correta) e q20 (recusa textual correta)
-- Issue #12/21 (Chat web): PR #22 aberto, 92 passed, aguarda teste funcional com Ollama + screenshot (liberado agora que os evals terminaram)
-- Testes: 88 passed na main
-- Bloqueios: nenhum
-- Próxima ação: proprietário revisar PR da #8 e decidir MIN_SCORE/juiz; teste funcional da #12
+- Testes: 92 passed (nesta branch; LLM_PROVIDER=fake)
+- Issue atual: #12 (GitHub #21) — Tela de chat web: `GET /` serve `src/rag_rh/api/static/index.html`, `/static` montado; HTML+CSS+JS puro (pergunta, fontes em cards, aviso amarelo de recusa com `reason`, latência/tokens, botão Reindexar)
+- Em paralelo: #8 — Evals na branch `issue-8-evals` (D6 aprovada: Ollama local qwen2.5:3b/7b + nomic-embed-text)
+- Pendente #12: teste funcional (uvicorn + Ollama, perguntas "Posso vender minhas férias?" e "Quem ganhou a Copa?") e screenshot no PR — aguarda término dos evals da #8
+- Pendente técnico: answer="" na recusa diverge do RF4; MIN_SCORE 0.35 baixo para nomic-embed-text (perguntas fora do escopo pontuam ~0.6) — calibrar com os resultados da #8
+- Próxima ação: após os evals, rodar o teste funcional da #12 e anexar screenshot ao PR

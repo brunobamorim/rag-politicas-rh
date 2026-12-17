@@ -4,10 +4,12 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -26,6 +28,7 @@ from rag_rh.rag import RAGPipeline
 from rag_rh.store import ChromaStore
 
 logger = get_api_logger()
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 def log_ask(
@@ -53,6 +56,7 @@ class AskRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     question: str = Field(min_length=1)
+    debug: bool = False
 
 
 class Source(BaseModel):
@@ -79,6 +83,7 @@ class AskResponse(BaseModel):
     sources: list[Source]
     latency_ms: int
     tokens: Tokens
+    debug: dict[str, Any] | None = None
 
 
 class IngestResponse(BaseModel):
@@ -109,6 +114,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         yield
 
     app = FastAPI(title="RAG Políticas de RH", lifespan=lifespan)
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -127,6 +133,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         logger.exception("Erro não tratado: %s", type(exc).__name__)
         return JSONResponse(status_code=500, content={"detail": "Erro interno"})
 
+    @app.get("/", include_in_schema=False)
+    def chat_page() -> FileResponse:
+        """Tela de chat (HTML + JS puro) que usa /ask e /ingest."""
+        return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
+
     @app.get("/health", response_model=HealthResponse)
     def health(request: Request) -> HealthResponse:
         """Status da API e quantidade de chunks indexados."""
@@ -141,7 +152,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         state.store.index_chunks(chunks, state.embedder)
         return IngestResponse(chunks=len(chunks))
 
-    @app.post("/ask", response_model=AskResponse)
+    @app.post("/ask", response_model=AskResponse, response_model_exclude_none=True)
     def ask(body: AskRequest, request: Request) -> AskResponse | JSONResponse:
         """Guardrails, resposta com fontes e log.
 
@@ -175,7 +186,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         state = request.app.state
         if state.store.count() == 0:
             raise HTTPException(status_code=503, detail="Índice vazio: execute POST /ingest antes.")
-        result = AskResponse.model_validate(state.pipeline.ask(body.question))
+        debug = body.debug and state.config.debug_enabled
+        answer = (
+            state.pipeline.ask(body.question, debug=True)
+            if debug
+            else state.pipeline.ask(body.question)
+        )
+        result = AskResponse.model_validate(answer)
         log_ask(body.question, result.refused, result.latency_ms, result.tokens.model_dump())
         return result
 
