@@ -59,6 +59,16 @@ Tentativa de prompt injection não é erro: `200` com `refused: true`, `reason: 
 No Git Bash do Windows, acentos passados direto no `-d` podem sair fora de UTF-8 (resposta 400); grave o JSON num arquivo UTF-8 e use `--data-binary @pergunta.json`.
 `MIN_SCORE=0.68` no `.env.example` foi calibrado nos evals com `nomic-embed-text` (#8). Com o provedor `fake` os scores ficam abaixo de 0,5 e tudo seria recusado; para explorar localmente com o fake use `MIN_SCORE=0` no `.env`.
 
+## Docker
+```bash
+docker compose up -d --build         # http://localhost:8000 (indexa as políticas na subida)
+curl -s localhost:8000/health        # {"status":"ok","chunks":30}
+```
+- O Ollama roda no **host**, não no container: o compose define `LLM_BASE_URL=http://host.docker.internal:11434/v1` (Docker Desktop no Windows/Mac; no Linux o `extra_hosts: host-gateway` do compose faz o mesmo papel).
+- `env_file: .env` é opcional; sem `.env` sobe com `LLM_PROVIDER=fake`. O `.env` não entra na imagem (`.dockerignore` e `COPY` só de `pyproject.toml`, `src/` e `data/policies/`).
+- O índice fica no volume `chroma_data`; `AUTO_INGEST=true` só indexa se ele estiver vazio. Se o provedor estiver fora do ar na subida, a API sobe assim mesmo e você roda `POST /ingest` depois.
+- A imagem roda como usuário não-root (`app`) e tem `HEALTHCHECK` em `/health`.
+
 ## Evals
 ```bash
 python -m rag_rh.evals.run --provider fake                      # valida o código, sem rede

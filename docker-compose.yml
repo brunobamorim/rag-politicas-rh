@@ -1,0 +1,25 @@
+# docker compose up -d  →  http://localhost:8000
+# O Ollama roda no host (não no container). Docker Desktop (Windows/Mac) resolve
+# host.docker.internal; no Linux o extra_hosts abaixo mapeia para o gateway do host.
+services:
+  api:
+    build: .
+    image: rag-politicas-rh:local
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      LLM_BASE_URL: http://host.docker.internal:11434/v1
+      CHROMA_DIR: /data/chroma
+      DATA_DIR: /app/data
+      AUTO_INGEST: "true"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - chroma_data:/data/chroma
+    restart: unless-stopped
+
+volumes:
+  chroma_data:

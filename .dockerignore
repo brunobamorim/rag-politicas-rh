@@ -1,0 +1,16 @@
+# Segredos e estado local nunca entram na imagem
+.env
+.env.*
+!.env.example
+.git
+.venv
+chroma_data
+reports
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+tests
+docs
+issues
+scripts
