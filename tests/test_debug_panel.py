@@ -108,6 +108,37 @@ def test_api_debug_enabled_and_requested(tmp_path: Path) -> None:
     assert all(isinstance(c["passed"], bool) for c in debug["all_chunks"])
 
 
+def test_api_refused_with_debug_shows_discarded_chunks(tmp_path: Path) -> None:
+    """Recusa por min_score + debug → debug com params e trechos descartados (passed=False)."""
+    settings = Settings(
+        _env_file=None,
+        llm_provider="fake",
+        chroma_dir=str(tmp_path / "chroma"),
+        data_dir=str(DATA_DIR),
+        min_score=1.0,
+        debug_enabled=True,
+    )
+    with TestClient(create_app(settings)) as client:
+        client.post("/ingest")
+        response = client.post("/ask", json={"question": QUESTION, "debug": True})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["refused"] is True and body["sources"] == []
+    debug = body["debug"]
+    assert debug["params"]["min_score"] == 1.0
+    assert len(debug["all_chunks"]) == settings.top_k
+    assert all(c["passed"] is False and c["score"] < 1.0 for c in debug["all_chunks"])
+    assert debug["prompt"] == {} and debug["timings_ms"]["generation"] == 0
+
+
+def test_chat_page_renders_debug_on_refusal(tmp_path: Path) -> None:
+    """A tela renderiza o painel também na recusa, com a explicação do min_score."""
+    with make_client(tmp_path, debug_enabled=False) as client:
+        html = client.get("/").text
+    assert "renderDebug(data.debug, data.refused)" in html
+    assert "nenhum trecho atingiu o min_score" in html
+
+
 def test_api_debug_disabled_ignores_request(tmp_path: Path) -> None:
     """debug_enabled=False + debug=true → campo ignorado, sem debug na resposta."""
     with make_client(tmp_path, debug_enabled=False) as client:
