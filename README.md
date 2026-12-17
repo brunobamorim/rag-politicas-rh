@@ -57,7 +57,7 @@ curl -s -X POST localhost:8000/ask \
 Erros: `422` para corpo inválido (incluindo pergunta vazia ou com mais de 500 caracteres), `503` se `/ask` for chamado antes de `/ingest`, `500` genérico sem stack trace.
 Tentativa de prompt injection não é erro: `200` com `refused: true`, `reason: "prompt_injection"` e `answer: "Pergunta não permitida."`.
 No Git Bash do Windows, acentos passados direto no `-d` podem sair fora de UTF-8 (resposta 400); grave o JSON num arquivo UTF-8 e use `--data-binary @pergunta.json`.
-Com o provedor `fake`, os scores ficam baixos e muitas perguntas são recusadas com o `MIN_SCORE=0.35` padrão; para explorar localmente use `MIN_SCORE=0` no `.env`.
+`MIN_SCORE=0.68` no `.env.example` foi calibrado nos evals com `nomic-embed-text` (#8). Com o provedor `fake` os scores ficam abaixo de 0,5 e tudo seria recusado; para explorar localmente com o fake use `MIN_SCORE=0` no `.env`.
 
 ## Evals
 ```bash
