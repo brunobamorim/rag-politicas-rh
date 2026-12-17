@@ -7,8 +7,10 @@ Tudo é feito pelo painel do Render; nenhum segredo vai para o repositório.
 |---|---|
 | Imagem | `Dockerfile.render` (o `Dockerfile` continua sendo o do uso local com Ollama) |
 | Plano | Free: 512 MB de RAM, disco efêmero, dorme após **15 min** sem tráfego |
-| LLM (chat) | `LLM_CHAT_MODELS`, tentados em ordem; 429/503 passa para o próximo |
-| Embeddings | `nvidia/nemotron-3-embed-1b:free`; se falhar na subida, usa o embedding fake |
+| LLM (chat) | `LLM_CHAT_MODELS`, tentados em ordem; 404/429/503 passa para o próximo |
+| Embeddings | `nvidia/nemotron-3.5-embed-1b:free`; se falhar na subida, usa o embedding fake |
+| Scores | `REFUSE_SCORE=0.32`, `MIN_SCORE=0.25` (calibrados para o nemotron-3.5; no Dockerfile) |
+| Debug | `DEBUG_ENABLED=true` — painel de debug ligado na demo (dados fictícios, ilustra o RAG) |
 | Limite | 10 perguntas/hora por IP no `POST /ask` (429 depois disso) |
 
 ## Antes de começar
@@ -31,8 +33,10 @@ Tudo é feito pelo painel do Render; nenhum segredo vai para o repositório.
 4. **Plano**: **Free**.
 5. **Variáveis de ambiente** (*Environment* → *Add Environment Variable*):
    - `OPENROUTER_API_KEY` = sua chave → marque como **Secret** (ou crie um *Secret File*/*Environment Group*; nunca no código)
+   - `REFUSE_SCORE=0.32` e `MIN_SCORE=0.25` (scores calibrados para o nemotron-3.5)
    - Opcional: `LLM_CHAT_MODELS` para trocar a ordem dos modelos; `RATE_LIMIT_PER_HOUR` para mudar o limite.
-   - Não é preciso definir `PORT`, `LLM_PROVIDER`, `AUTO_INGEST` nem `DEBUG_ENABLED`: o `Dockerfile.render` já traz os valores (`openrouter`, `true`, `false`) e o Render injeta a `PORT`.
+   - Não é preciso definir `PORT`, `LLM_PROVIDER`, `AUTO_INGEST`, `INGEST_ENABLED`, `REFUSE_SCORE`, `MIN_SCORE` nem `DEBUG_ENABLED`: o `Dockerfile.render` já traz os valores padrão e o Render injeta a `PORT`.
+   - `DEBUG_ENABLED=true` está ligado na demo de propósito: com dados fictícios, o painel de debug ilustra o funcionamento do RAG (scores de similaridade, prompt enviado ao LLM, tempos de cada etapa).
 6. **Health check** (*Advanced*): *Health Check Path* = `/health`.
 7. **Deploy**: **Create Web Service**. Acompanhe a aba *Logs* até aparecer `auto_ingest` com `"chunks": 30` e `Uvicorn running on http://0.0.0.0:10000`.
 
@@ -60,7 +64,7 @@ Na 11ª pergunta dentro de uma hora (mesmo IP) a API responde `429 {"detail":"Li
 
 ## Limitações conhecidas
 
-- **Calibração**: `REFUSE_SCORE=0.68` e `MIN_SCORE=0.35` foram calibrados com `nomic-embed-text` (#8). Com o nemotron os scores mudam; rode os evals e ajuste as duas variáveis no painel. Se os embeddings caírem no fake (log `embeddings falharam ... usando o fake`), os scores ficam abaixo de 0.5 e quase tudo é recusado — use `REFUSE_SCORE=0` e `MIN_SCORE=0` só para diagnóstico.
+- **Calibração do nemotron-3.5**: `REFUSE_SCORE=0.68` e `MIN_SCORE=0.35` foram calibrados com `nomic-embed-text` (#8). O `nvidia/nemotron-3.5-embed-1b:free` produz scores em faixa diferente: perguntas válidas retornam **0,47–0,64**; perguntas fora do escopo retornam **≤ 0,18**. Use no painel do Render: `REFUSE_SCORE=0.32` e `MIN_SCORE=0.25`. Se os embeddings caírem no fake (log `embeddings falharam ... usando o fake`), os scores ficam abaixo de 0,5 e quase tudo é recusado — use `REFUSE_SCORE=0` e `MIN_SCORE=0` só para diagnóstico.
 - **Sem chave**: se `OPENROUTER_API_KEY` (e `LLM_API_KEY`) estiverem vazias, a API sobe com os provedores fake e as respostas começam com `[fake]`.
 - **IP do rate limit**: vem do primeiro item de `X-Forwarded-For`, que o cliente pode forjar. Suficiente para conter uso casual da demo; não é proteção contra abuso deliberado.
 - **Cota dos modelos `:free`**: se todos os modelos da lista devolverem 429, o `/ask` responde 500 (`Erro interno`) até a cota renovar.

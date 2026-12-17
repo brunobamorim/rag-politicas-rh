@@ -21,11 +21,10 @@ class Settings(BaseSettings):
     # OpenRouter (só se llm_provider=openrouter; chave vazia cai para LLM_API_KEY)
     openrouter_api_key: str = ""
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
-    # Modelos de chat tentados em ordem (vírgula); o próximo entra em 429/503
-    llm_chat_models: str = (
-        "google/gemma-3-4b-it:free,liquid/lfm-2.5-2.6b:free,meta-llama/llama-3.2-3b-instruct:free"
-    )
-    openrouter_embedding_model: str = "nvidia/nemotron-3-embed-1b:free"
+    # Modelos de chat tentados em ordem (vírgula); o próximo entra em 404/429/503.
+    # "openrouter/free" é o roteador gratuito da OpenRouter (funciona em produção).
+    llm_chat_models: str = "openrouter/free"
+    openrouter_embedding_model: str = "nvidia/nemotron-3.5-embed-1b:free"
 
     # Azure OpenAI (só se llm_provider=azure)
     azure_openai_endpoint: str = ""
@@ -48,6 +47,9 @@ class Settings(BaseSettings):
 
     # Indexa as políticas na subida da API se o índice estiver vazio (Docker/Render)
     auto_ingest: bool = False
+
+    # Habilita POST /ingest (false em produção para evitar reindexação manual)
+    ingest_enabled: bool = True
 
     # Limite de POST /ask por IP e por hora (demo pública)
     rate_limit_per_hour: int = 10

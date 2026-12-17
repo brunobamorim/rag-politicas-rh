@@ -110,8 +110,11 @@ def test_render_dockerfile_env_and_user(dockerfile: str) -> None:
     """AUTO_INGEST ligado, debug desligado, OpenRouter, imagem slim e usuário não-root."""
     assert "python:3.12-slim" in dockerfile
     assert "AUTO_INGEST=true" in dockerfile
-    assert "DEBUG_ENABLED=false" in dockerfile
+    assert "INGEST_ENABLED=false" in dockerfile
+    assert "DEBUG_ENABLED=true" in dockerfile
     assert "LLM_PROVIDER=openrouter" in dockerfile
+    assert "REFUSE_SCORE=0.32" in dockerfile
+    assert "MIN_SCORE=0.25" in dockerfile
     assert "\nUSER app" in dockerfile
 
 
@@ -258,3 +261,50 @@ def test_index_has_demo_banners(tmp_path: Path) -> None:
     assert "Demo com dados fictícios da Nortec S.A." in html
     assert "Primeira resposta pode levar ~1 min (serviço em modo sleep)." in html
     assert html.index("demo-banners") < html.index("<main>")
+
+
+# --- Ajustes pós-deploy (#14) ---------------------------------------------------
+
+
+def test_llm_falls_back_on_404_model_removed() -> None:
+    """404 (modelo removido) também passa para o próximo, não relança na hora."""
+    llm, completions = make_llm({MODELS[0]: 404, MODELS[1]: "ok", MODELS[2]: "ok"})
+    text, _ = llm.generate([{"role": "user", "content": "oi"}])
+    assert text == "ok"
+    assert completions.calls == MODELS[:2]
+
+
+def test_ingest_disabled_returns_403(tmp_path: Path) -> None:
+    """INGEST_ENABLED=false → POST /ingest devolve 403."""
+    settings = make_settings(tmp_path, ingest_enabled=False, auto_ingest=False)
+    with TestClient(create_app(settings)) as client:
+        response = client.post("/ingest")
+    assert response.status_code == 403
+    assert "desabilitada" in response.json()["detail"].lower()
+
+
+def test_health_exposes_ingest_enabled(tmp_path: Path) -> None:
+    """GET /health inclui o campo ingest_enabled para a UI esconder o botão."""
+    settings = make_settings(tmp_path, ingest_enabled=False, auto_ingest=False)
+    with TestClient(create_app(settings)) as client:
+        data = client.get("/health").json()
+    assert data["ingest_enabled"] is False
+    assert "debug_enabled" in data
+
+
+def test_health_exposes_debug_enabled(tmp_path: Path) -> None:
+    """GET /health inclui debug_enabled para a UI esconder o checkbox de debug."""
+    settings_on = make_settings(tmp_path, debug_enabled=True, auto_ingest=False)
+    settings_off = make_settings(tmp_path, debug_enabled=False, auto_ingest=False)
+    with TestClient(create_app(settings_on)) as c:
+        assert c.get("/health").json()["debug_enabled"] is True
+    with TestClient(create_app(settings_off)) as c:
+        assert c.get("/health").json()["debug_enabled"] is False
+
+
+def test_default_embedding_model_is_nemotron35() -> None:
+    """DEFAULT_EMBEDDING_MODEL deve apontar para o nemotron-3.5 (3-embed-1b foi removido)."""
+    from rag_rh.providers.openrouter import DEFAULT_EMBEDDING_MODEL
+
+    assert "nemotron-3.5" in DEFAULT_EMBEDDING_MODEL
+    assert DEFAULT_EMBEDDING_MODEL.endswith(":free")

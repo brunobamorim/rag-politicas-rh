@@ -1,6 +1,7 @@
 """Provedores OpenRouter (API compatível com OpenAI) para a demo no Render.
 
-- Chat: tenta cada modelo de `LLM_CHAT_MODELS` em ordem; 429/503 passa para o próximo.
+- Chat: tenta cada modelo de `LLM_CHAT_MODELS` em ordem; 404/429/503 passa para o próximo.
+  404 = modelo removido; 429 = cota esgotada; 503 = indisponível.
 - Embeddings: modelo free da OpenRouter; sem chave, ou se a 1ª chamada falhar,
   usa o `FakeEmbeddingProvider` (sem rede) até o processo reiniciar.
 """
@@ -16,8 +17,8 @@ from rag_rh.providers.openai_compat import OpenAICompatEmbeddingProvider, _usage
 logger = logging.getLogger(__name__)
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_EMBEDDING_MODEL = "nvidia/nemotron-3-embed-1b:free"
-RETRY_STATUS = frozenset({429, 503})
+DEFAULT_EMBEDDING_MODEL = "nvidia/nemotron-3.5-embed-1b:free"
+RETRY_STATUS = frozenset({404, 429, 503})
 
 
 def make_openrouter_client(api_key: str, base_url: str = OPENROUTER_BASE_URL) -> OpenAI:
@@ -26,7 +27,7 @@ def make_openrouter_client(api_key: str, base_url: str = OPENROUTER_BASE_URL) ->
 
 
 class OpenRouterLLMProvider(LLMProvider):
-    """Chat com fallback de modelo: 429 (cota) ou 503 (indisponível) tenta o próximo."""
+    """Chat com fallback: 404 (removido), 429 (cota) ou 503 (indisponível) tenta o próximo."""
 
     def __init__(self, client: OpenAI, models: list[str]) -> None:
         if not models:
