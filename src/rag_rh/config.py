@@ -12,11 +12,20 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     # LLM
-    llm_provider: Literal["fake", "openai", "azure"] = "fake"
+    llm_provider: Literal["fake", "openai", "azure", "openrouter"] = "fake"
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
     embedding_model: str = ""
+
+    # OpenRouter (só se llm_provider=openrouter; chave vazia cai para LLM_API_KEY)
+    openrouter_api_key: str = ""
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    # Modelos de chat tentados em ordem (vírgula); o próximo entra em 429/503
+    llm_chat_models: str = (
+        "google/gemma-3-4b-it:free,liquid/lfm-2.5-2.6b:free,meta-llama/llama-3.2-3b-instruct:free"
+    )
+    openrouter_embedding_model: str = "nvidia/nemotron-3-embed-1b:free"
 
     # Azure OpenAI (só se llm_provider=azure)
     azure_openai_endpoint: str = ""
@@ -36,6 +45,17 @@ class Settings(BaseSettings):
 
     # Painel de debug do /ask (desligado: o campo `debug` do body é ignorado)
     debug_enabled: bool = False
+
+    # Indexa as políticas na subida da API se o índice estiver vazio (Docker/Render)
+    auto_ingest: bool = False
+
+    # Limite de POST /ask por IP e por hora (demo pública)
+    rate_limit_per_hour: int = 10
+
+    @property
+    def chat_models(self) -> list[str]:
+        """Lista de `LLM_CHAT_MODELS`, sem espaços nem itens vazios."""
+        return [m.strip() for m in self.llm_chat_models.split(",") if m.strip()]
 
 
 @lru_cache

@@ -10,6 +10,7 @@ dependencies = [
     "pydantic-settings",
     "chromadb",
     "openai",
+    "slowapi",
 ]
 
 [project.optional-dependencies]

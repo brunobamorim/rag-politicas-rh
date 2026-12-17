@@ -1,0 +1,36 @@
+# Imagem da demo pública no Render (plano Free: 512 MB, dorme após 15 min sem tráfego).
+# O Dockerfile principal (Ollama no host) continua sendo o do desenvolvimento local.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PORT=10000 \
+    LLM_PROVIDER=openrouter \
+    AUTO_INGEST=true \
+    DEBUG_ENABLED=false \
+    RATE_LIMIT_PER_HOUR=10 \
+    DATA_DIR=/app/data \
+    CHROMA_DIR=/app/chroma
+
+WORKDIR /app
+
+# Só o necessário: o .env nunca entra na imagem. A chave vem do painel do Render
+# (OPENROUTER_API_KEY como Secret), nunca do build.
+COPY pyproject.toml README.md ./
+COPY src ./src
+RUN pip install .
+
+COPY data/policies ./data/policies
+
+# Disco do plano Free é efêmero: o índice é recriado na subida (AUTO_INGEST=true).
+RUN useradd --create-home --uid 10001 app \
+    && mkdir -p /app/chroma \
+    && chown -R app:app /app/chroma
+USER app
+
+EXPOSE 10000
+
+# Forma shell para expandir $PORT, que o Render injeta; exec mantém o uvicorn como PID 1.
+CMD ["sh", "-c", "exec uvicorn rag_rh.api.main:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1"]
