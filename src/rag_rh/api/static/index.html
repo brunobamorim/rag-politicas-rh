@@ -70,6 +70,7 @@
       border: 1px solid var(--border); border-radius: 6px; padding: 10px; margin: 6px 0 10px;
     }
     .debug details > summary { cursor: pointer; font-size: .88rem; margin-top: 4px; }
+    .refusal-why { font-size: .85rem; background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: 6px; padding: 6px 10px; margin: 0 0 8px; }
     .score-note { font-style: italic; color: var(--muted); font-size: .82rem; margin: 14px 0; }
     [hidden] { display: none !important; }
     @media (max-width: 520px) {
@@ -120,6 +121,7 @@
       <h3>Parâmetros</h3>
       <table id="debug-params"></table>
       <h3>Trechos buscados</h3>
+      <p id="debug-refusal" class="refusal-why" hidden></p>
       <ul id="debug-chunks" class="chunks"></ul>
       <h3>Prompt enviado</h3>
       <div id="debug-prompt"></div>
@@ -218,7 +220,16 @@
     return block;
   }
 
-  function renderDebug(debug) {
+  function refusalReason(debug) {
+    const chunks = debug.all_chunks || [];
+    const minScore = (debug.params || {}).min_score;
+    if (!chunks.length) return "Recusada: a busca não retornou nenhum trecho.";
+    if (chunks.some((c) => c.passed)) return "";
+    const best = Math.max(...chunks.map((c) => Number(c.score)));
+    return `Recusada: nenhum trecho atingiu o min_score ${minScore} (maior score: ${best.toFixed(2)}).`;
+  }
+
+  function renderDebug(debug, refused) {
     const panel = $("debug");
     panel.open = false;
     panel.hidden = !debug;
@@ -237,6 +248,9 @@
       item.append(head, el("div", c.excerpt));
       return item;
     });
+    const why = $("debug-refusal");
+    why.textContent = refused ? refusalReason(debug) : "";
+    why.hidden = !why.textContent;
     $("debug-chunks").replaceChildren(...(chunks.length ? chunks : [el("li", "Nenhum trecho retornado.")]));
     const prompt = debug.prompt || {};
     $("debug-prompt").replaceChildren(
@@ -266,7 +280,7 @@
     const sources = $("sources");
     sources.replaceChildren(...(data.sources || []).map(renderSource));
     $("sources-block").hidden = !(data.sources && data.sources.length);
-    renderDebug(data.debug);
+    renderDebug(data.debug, data.refused);  // também na recusa: explica por que foi recusada
   }
 
   function buildAskBody(text) {
