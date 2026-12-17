@@ -72,6 +72,11 @@
     .debug details > summary { cursor: pointer; font-size: .88rem; margin-top: 4px; }
     .refusal-why { font-size: .85rem; background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: 6px; padding: 6px 10px; margin: 0 0 8px; }
     .score-note { font-style: italic; color: var(--muted); font-size: .82rem; margin: 14px 0; }
+    .demo-banners { position: sticky; top: 0; z-index: 10; }
+    .demo-banner {
+      margin: 0; padding: 8px 16px; text-align: center; font-size: .9rem;
+      background: #fff9c4; color: #5c4b00; border-bottom: 1px solid #e9d86a;
+    }
     [hidden] { display: none !important; }
     @media (max-width: 520px) {
       main { padding: 16px 12px 32px; }
@@ -81,6 +86,10 @@
   </style>
 </head>
 <body>
+<div class="demo-banners" role="note">
+  <p class="demo-banner">Demo com dados fictícios da Nortec S.A.</p>
+  <p class="demo-banner">Primeira resposta pode levar ~1 min (serviço em modo sleep).</p>
+</div>
 <main>
   <header>
     <div>
