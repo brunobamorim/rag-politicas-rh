@@ -121,6 +121,7 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
         llm_provider="fake",
         chroma_dir=str(tmp_path / "chroma"),
         data_dir=str(DATA_DIR),
+        refuse_score=0.0,
         min_score=0.0,
     )
     with TestClient(create_app(settings)) as c:

@@ -35,11 +35,16 @@ def make_pipeline(store: ChromaStore, **overrides: object) -> RAGPipeline:
 
 def test_ask_debug_has_all_fields(store: ChromaStore) -> None:
     """debug=True devolve params, all_chunks, prompt, timings_ms e score_note."""
-    result = make_pipeline(store, min_score=0.0, top_k=4).ask(QUESTION, debug=True)
+    result = make_pipeline(store, refuse_score=0.0, min_score=0.0, top_k=4).ask(
+        QUESTION, debug=True
+    )
     debug = result["debug"]
     assert set(debug) == DEBUG_KEYS
     assert debug["params"]["top_k"] == 4 and debug["params"]["chunk_size"] == 800
-    assert {"model", "embedding_model", "chunk_overlap", "min_score"} <= set(debug["params"])
+    params = {"model", "embedding_model", "chunk_overlap", "refuse_score", "min_score"}
+    assert params <= set(debug["params"])
+    flags = [c["used_for_refuse_check"] for c in debug["all_chunks"]]
+    assert flags == [True, False, False, False]
     assert len(debug["all_chunks"]) == 4
     assert debug["prompt"]["system"] == SYSTEM_PROMPT
     assert QUESTION in debug["prompt"]["user"]
@@ -51,12 +56,12 @@ def test_all_chunks_marks_passed_and_discarded(store: ChromaStore) -> None:
     """all_chunks traz os descartados pelo min_score com passed=False."""
     scores = [
         c["score"]
-        for c in make_pipeline(store, min_score=0.0).ask(QUESTION, debug=True)["debug"][
-            "all_chunks"
-        ]
+        for c in make_pipeline(store, refuse_score=0.0, min_score=0.0).ask(QUESTION, debug=True)[
+            "debug"
+        ]["all_chunks"]
     ]
     threshold = (max(scores) + min(scores)) / 2
-    result = make_pipeline(store, min_score=threshold).ask(QUESTION, debug=True)
+    result = make_pipeline(store, refuse_score=0.0, min_score=threshold).ask(QUESTION, debug=True)
     chunks = result["debug"]["all_chunks"]
     assert {c["passed"] for c in chunks} == {True, False}
     assert all(c["passed"] == (c["score"] >= threshold) for c in chunks)
@@ -66,7 +71,7 @@ def test_all_chunks_marks_passed_and_discarded(store: ChromaStore) -> None:
 
 def test_refused_debug_has_empty_prompt_and_zero_generation(store: ChromaStore) -> None:
     """Recusa: prompt vazio, generation 0 e todos os trechos com passed=False."""
-    debug = make_pipeline(store, min_score=1.0).ask(QUESTION, debug=True)["debug"]
+    debug = make_pipeline(store, refuse_score=1.0, min_score=1.0).ask(QUESTION, debug=True)["debug"]
     assert debug["prompt"] == {}
     assert debug["timings_ms"]["generation"] == 0
     assert debug["all_chunks"] and not any(c["passed"] for c in debug["all_chunks"])
@@ -74,7 +79,7 @@ def test_refused_debug_has_empty_prompt_and_zero_generation(store: ChromaStore) 
 
 def test_ask_without_debug_has_no_debug_key(store: ChromaStore) -> None:
     """Sem debug o retorno é o contrato de antes."""
-    result = make_pipeline(store, min_score=0.0).ask(QUESTION)
+    result = make_pipeline(store, refuse_score=0.0, min_score=0.0).ask(QUESTION)
     assert set(result) == {"answer", "refused", "sources", "latency_ms", "tokens"}
 
 
@@ -85,6 +90,7 @@ def make_client(tmp_path: Path, debug_enabled: bool) -> TestClient:
         llm_provider="fake",
         chroma_dir=str(tmp_path / "chroma"),
         data_dir=str(DATA_DIR),
+        refuse_score=0.0,
         min_score=0.0,
         debug_enabled=debug_enabled,
     )
@@ -109,13 +115,14 @@ def test_api_debug_enabled_and_requested(tmp_path: Path) -> None:
 
 
 def test_api_refused_with_debug_shows_discarded_chunks(tmp_path: Path) -> None:
-    """Recusa por min_score + debug → debug com params e trechos descartados (passed=False)."""
+    """Recusa por REFUSE_SCORE + debug → params com os dois limiares e todos os trechos."""
     settings = Settings(
         _env_file=None,
         llm_provider="fake",
         chroma_dir=str(tmp_path / "chroma"),
         data_dir=str(DATA_DIR),
-        min_score=1.0,
+        refuse_score=1.0,
+        min_score=0.0,
         debug_enabled=True,
     )
     with TestClient(create_app(settings)) as client:
@@ -125,18 +132,24 @@ def test_api_refused_with_debug_shows_discarded_chunks(tmp_path: Path) -> None:
     body = response.json()
     assert body["refused"] is True and body["sources"] == []
     debug = body["debug"]
-    assert debug["params"]["min_score"] == 1.0
-    assert len(debug["all_chunks"]) == settings.top_k
-    assert all(c["passed"] is False and c["score"] < 1.0 for c in debug["all_chunks"])
+    assert debug["params"]["refuse_score"] == 1.0
+    assert debug["params"]["min_score"] == 0.0
+    chunks = debug["all_chunks"]
+    assert len(chunks) == settings.top_k
+    assert all(c["passed"] is True and c["score"] < 1.0 for c in chunks)
+    assert [c["used_for_refuse_check"] for c in chunks] == [True, False, False, False]
+    assert chunks[0]["score"] == max(c["score"] for c in chunks)
     assert debug["prompt"] == {} and debug["timings_ms"]["generation"] == 0
 
 
 def test_chat_page_renders_debug_on_refusal(tmp_path: Path) -> None:
-    """A tela renderiza o painel também na recusa, com a explicação do min_score."""
+    """A tela renderiza o painel também na recusa, explicando o refuse_score/min_score."""
     with make_client(tmp_path, debug_enabled=False) as client:
         html = client.get("/").text
     assert "renderDebug(data.debug, data.refused)" in html
+    assert "ficou abaixo do refuse_score" in html
     assert "nenhum trecho atingiu o min_score" in html
+    assert '["refuse_score", p.refuse_score]' in html
 
 
 def test_api_debug_disabled_ignores_request(tmp_path: Path) -> None:

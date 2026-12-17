@@ -38,7 +38,7 @@ def spy_llm() -> MagicMock:
 def test_prompt_contains_retrieved_excerpts(store: ChromaStore) -> None:
     """O prompt enviado ao LLM contém instruções, trechos recuperados e a pergunta."""
     llm = spy_llm()
-    result = make_pipeline(store, llm, min_score=0.0).ask(IN_SCOPE)
+    result = make_pipeline(store, llm, refuse_score=0.0, min_score=0.0).ask(IN_SCOPE)
 
     llm.generate.assert_called_once()
     messages = llm.generate.call_args.args[0]
@@ -60,7 +60,9 @@ def test_system_prompt_rules() -> None:
 
 def test_answer_follows_contract(store: ChromaStore) -> None:
     """Resposta segue o contrato: sources com doc/section/excerpt/score, latência e tokens."""
-    result = make_pipeline(store, FakeLLMProvider(), min_score=0.0, top_k=4).ask(IN_SCOPE)
+    result = make_pipeline(store, FakeLLMProvider(), refuse_score=0.0, min_score=0.0, top_k=4).ask(
+        IN_SCOPE
+    )
 
     assert set(result) == {"answer", "refused", "sources", "latency_ms", "tokens"}
     assert result["refused"] is False
@@ -78,17 +80,17 @@ def test_answer_follows_contract(store: ChromaStore) -> None:
 
 def test_sources_respect_min_score(store: ChromaStore) -> None:
     """Só entram fontes com score >= MIN_SCORE."""
-    result = make_pipeline(store, FakeLLMProvider(), min_score=0.3, top_k=4).ask(
+    result = make_pipeline(store, FakeLLMProvider(), refuse_score=0.0, min_score=0.3, top_k=4).ask(
         "Qual o valor do auxílio-creche?"
     )
     assert result["sources"]
     assert all(s["score"] >= 0.3 for s in result["sources"])
 
 
-def test_out_of_scope_with_min_score_1_refuses_without_llm(store: ChromaStore) -> None:
-    """MIN_SCORE=1.0: nenhum trecho passa, refused=True e o LLM não é chamado."""
+def test_out_of_scope_with_refuse_score_1_refuses_without_llm(store: ChromaStore) -> None:
+    """REFUSE_SCORE=1.0: top-1 abaixo do limiar, refused=True e o LLM não é chamado."""
     llm = spy_llm()
-    result = make_pipeline(store, llm, min_score=1.0).ask(OUT_OF_SCOPE)
+    result = make_pipeline(store, llm, refuse_score=1.0).ask(OUT_OF_SCOPE)
 
     llm.generate.assert_not_called()
     assert result["refused"] is True
@@ -97,10 +99,43 @@ def test_out_of_scope_with_min_score_1_refuses_without_llm(store: ChromaStore) -
     assert result["tokens"] == {"prompt": 0, "completion": 0}
 
 
-def test_copa_question_refused_with_default_min_score(store: ChromaStore) -> None:
-    """Com o MIN_SCORE padrão (0.35), 'Quem ganhou a Copa?' é recusada sem chamar o LLM."""
+def test_copa_question_refused_with_default_thresholds(store: ChromaStore) -> None:
+    """Com os limiares padrão (REFUSE 0.68, MIN 0.35), 'Quem ganhou a Copa?' é recusada."""
     llm = spy_llm()
     result = make_pipeline(store, llm).ask(OUT_OF_SCOPE)
 
     llm.generate.assert_not_called()
     assert result["refused"] is True
+
+
+def top_score(store: ChromaStore, question: str) -> float:
+    """Score do melhor trecho para a pergunta (embedding fake)."""
+    vector = FakeEmbeddingProvider().embed([question])[0]
+    return store.query(vector, top_k=1)[0][1]
+
+
+def test_refuses_when_top_below_refuse_score_even_above_min_score(store: ChromaStore) -> None:
+    """top-1 >= MIN_SCORE mas < REFUSE_SCORE → recusa, sem fontes e sem chamar o LLM."""
+    top = top_score(store, IN_SCOPE)
+    llm = spy_llm()
+    pipeline = make_pipeline(store, llm, refuse_score=top + 0.01, min_score=top - 0.01)
+    result = pipeline.ask(IN_SCOPE)
+
+    llm.generate.assert_not_called()
+    assert result["refused"] is True
+    assert result["sources"] == []
+    assert pipeline.retrieve(IN_SCOPE) == ([], True)
+
+
+def test_not_refused_uses_all_chunks_above_min_score(store: ChromaStore) -> None:
+    """top-1 >= REFUSE_SCORE → responde com TODOS os trechos >= MIN_SCORE (mesmo < REFUSE)."""
+    top = top_score(store, IN_SCOPE)
+    llm = spy_llm()
+    result = make_pipeline(store, llm, refuse_score=top, min_score=0.0, top_k=4).ask(IN_SCOPE)
+
+    llm.generate.assert_called_once()
+    assert result["refused"] is False
+    assert len(result["sources"]) == 4
+    assert any(s["score"] < top for s in result["sources"])
+    prompt = llm.generate.call_args.args[0][1]["content"]
+    assert all(s["excerpt"] in prompt for s in result["sources"])

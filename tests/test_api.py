@@ -25,8 +25,8 @@ def make_settings(tmp_path: Path, **overrides: object) -> Settings:
 
 @pytest.fixture
 def client(tmp_path: Path) -> Iterator[TestClient]:
-    """Cliente com lifespan (startup/shutdown) e MIN_SCORE=0 para não recusar no fake."""
-    with TestClient(create_app(make_settings(tmp_path, min_score=0.0))) as c:
+    """Cliente com lifespan e REFUSE_SCORE=MIN_SCORE=0 para não recusar no fake."""
+    with TestClient(create_app(make_settings(tmp_path, refuse_score=0.0, min_score=0.0))) as c:
         yield c
 
 
@@ -65,8 +65,8 @@ def test_ask_after_ingest(client: TestClient) -> None:
 
 
 def test_ask_refused_out_of_scope(tmp_path: Path) -> None:
-    """Com MIN_SCORE=1.0 a pergunta é recusada (200, refused=True, sem fontes)."""
-    with TestClient(create_app(make_settings(tmp_path, min_score=1.0))) as c:
+    """Com REFUSE_SCORE=1.0 a pergunta é recusada (200, refused=True, sem fontes)."""
+    with TestClient(create_app(make_settings(tmp_path, refuse_score=1.0))) as c:
         c.post("/ingest")
         body = c.post("/ask", json={"question": "Quem ganhou a Copa?"}).json()
     assert body["refused"] is True
@@ -95,7 +95,7 @@ def test_ask_invalid_body_returns_422(client: TestClient, payload: dict[str, obj
 
 def test_unexpected_error_returns_500_without_trace(tmp_path: Path) -> None:
     """Erro inesperado no pipeline → 500 genérico, sem stack trace nem mensagem interna."""
-    app = create_app(make_settings(tmp_path, min_score=0.0))
+    app = create_app(make_settings(tmp_path, refuse_score=0.0, min_score=0.0))
     with TestClient(app, raise_server_exceptions=False) as c:
         c.post("/ingest")
 
