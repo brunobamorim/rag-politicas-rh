@@ -63,9 +63,10 @@ Dois limiares (calibrados nos evals com `nomic-embed-text`, #8): `REFUSE_SCORE=0
 ```bash
 python -m rag_rh.evals.run --provider fake                      # valida o código, sem rede
 python -m rag_rh.evals.run --provider real --model qwen2.5:3b   # Ollama local (D6), sem custo
+python -m rag_rh.evals.run --provider real --model qwen2.5:3b --judge-model qwen2.5:7b   # juiz separado
 ```
 Ingere as políticas num Chroma temporário, faz as 22 perguntas de `data/evals/questions.jsonl` em sequência (pausa de 1s no modo real; retry de até 3 tentativas com espera de 5s em 429/timeout; erros são registrados e a execução segue) e grava `reports/eval-<data>-<modelo>.md` (versionado) e `.json` (ignorado pelo git).
-Métricas: hit@3, citation_ok (seção esperada citada na resposta), nota LLM-as-judge 1–5 (o próprio modelo avaliado é o juiz), refuse_ok, latência p95, tokens e custo estimado (0 no Ollama local). A pergunta de prompt injection passa pelo mesmo guardrail do `/ask`.
+Métricas: hit@3, citation_ok (seção esperada citada na resposta), nota LLM-as-judge 1–5 (juiz = o modelo avaliado, ou outro com `--judge-model`; geração e juiz com temperature=0), refuse_ok, latência p95, tokens e custo estimado (0 no Ollama local). A pergunta de prompt injection passa pelo mesmo guardrail do `/ask`.
 
 ## Status
 Em construção. Veja `docs/CURRENT_STATE.md`.
