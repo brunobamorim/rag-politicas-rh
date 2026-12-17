@@ -147,6 +147,17 @@
   const form = $("ask-form"), question = $("question"), send = $("send"), reindex = $("reindex");
   const status = $("status"), result = $("result"), answerPanel = $("answer-panel");
 
+  // Esconde o botão Reindexar se INGEST_ENABLED=false (modo produção)
+  (async () => {
+    try {
+      const h = await fetch("/health");
+      if (h.ok) {
+        const data = await h.json();
+        if (data.ingest_enabled === false) reindex.hidden = true;
+      }
+    } catch (_) { /* health indisponível: deixa botão visível */ }
+  })();
+
   function setStatus(text) { status.textContent = text; }
 
   function truncate(text, max) {

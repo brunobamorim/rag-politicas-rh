@@ -34,7 +34,7 @@ def test_health_has_chunks(client: TestClient) -> None:
     """GET /health → 200 com campo chunks."""
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "chunks": 0}
+    assert response.json() == {"status": "ok", "chunks": 0, "ingest_enabled": True}
 
 
 def test_ingest_indexes_policies(client: TestClient) -> None:

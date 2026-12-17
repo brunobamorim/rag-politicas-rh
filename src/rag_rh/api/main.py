@@ -100,6 +100,7 @@ class HealthResponse(BaseModel):
 
     status: str
     chunks: int
+    ingest_enabled: bool
 
 
 def ingest_policies(config: Settings, store: ChromaStore, embedder: EmbeddingProvider) -> int:
@@ -180,12 +181,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/health", response_model=HealthResponse)
     def health(request: Request) -> HealthResponse:
         """Status da API e quantidade de chunks indexados."""
-        return HealthResponse(status="ok", chunks=request.app.state.store.count())
+        state = request.app.state
+        return HealthResponse(
+            status="ok",
+            chunks=state.store.count(),
+            ingest_enabled=state.config.ingest_enabled,
+        )
 
     @app.post("/ingest", response_model=IngestResponse)
     def ingest(request: Request) -> IngestResponse:
-        """(Re)indexa as políticas de `DATA_DIR/policies` (upsert idempotente)."""
+        """(Re)indexa as políticas de `DATA_DIR/policies` (upsert idempotente).
+
+        403: `INGEST_ENABLED=false` (modo produção).
+        """
         state = request.app.state
+        if not state.config.ingest_enabled:
+            raise HTTPException(status_code=403, detail="Reindexação desabilitada em produção.")
         return IngestResponse(chunks=ingest_policies(state.config, state.store, state.embedder))
 
     @app.post("/ask", response_model=AskResponse, response_model_exclude_none=True)

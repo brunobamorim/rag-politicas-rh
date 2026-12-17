@@ -258,3 +258,39 @@ def test_index_has_demo_banners(tmp_path: Path) -> None:
     assert "Demo com dados fictícios da Nortec S.A." in html
     assert "Primeira resposta pode levar ~1 min (serviço em modo sleep)." in html
     assert html.index("demo-banners") < html.index("<main>")
+
+
+# --- Ajustes pós-deploy (#14) ---------------------------------------------------
+
+
+def test_llm_falls_back_on_404_model_removed() -> None:
+    """404 (modelo removido) também passa para o próximo, não relança na hora."""
+    llm, completions = make_llm({MODELS[0]: 404, MODELS[1]: "ok", MODELS[2]: "ok"})
+    text, _ = llm.generate([{"role": "user", "content": "oi"}])
+    assert text == "ok"
+    assert completions.calls == MODELS[:2]
+
+
+def test_ingest_disabled_returns_403(tmp_path: Path) -> None:
+    """INGEST_ENABLED=false → POST /ingest devolve 403."""
+    settings = make_settings(tmp_path, ingest_enabled=False, auto_ingest=False)
+    with TestClient(create_app(settings)) as client:
+        response = client.post("/ingest")
+    assert response.status_code == 403
+    assert "desabilitada" in response.json()["detail"].lower()
+
+
+def test_health_exposes_ingest_enabled(tmp_path: Path) -> None:
+    """GET /health inclui o campo ingest_enabled para a UI esconder o botão."""
+    settings = make_settings(tmp_path, ingest_enabled=False, auto_ingest=False)
+    with TestClient(create_app(settings)) as client:
+        data = client.get("/health").json()
+    assert data["ingest_enabled"] is False
+
+
+def test_default_embedding_model_is_nemotron35() -> None:
+    """DEFAULT_EMBEDDING_MODEL deve apontar para o nemotron-3.5 (3-embed-1b foi removido)."""
+    from rag_rh.providers.openrouter import DEFAULT_EMBEDDING_MODEL
+
+    assert "nemotron-3.5" in DEFAULT_EMBEDDING_MODEL
+    assert DEFAULT_EMBEDDING_MODEL.endswith(":free")
