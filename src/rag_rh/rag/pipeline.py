@@ -55,11 +55,24 @@ class RAGPipeline:
         self.embedder = embedder
         self.config = config
 
-    def retrieve(self, question: str) -> list[tuple[Chunk, float]]:
-        """Busca os TOP_K trechos e mantém só os com score >= MIN_SCORE."""
+    def select(
+        self, all_hits: list[tuple[Chunk, float]]
+    ) -> tuple[list[tuple[Chunk, float]], bool]:
+        """Aplica os dois limiares: (trechos de contexto, recusado).
+
+        Recusa se o top-1 ficar abaixo de REFUSE_SCORE (ou se nenhum trecho passar do
+        MIN_SCORE); senão o contexto são todos os trechos com score >= MIN_SCORE.
+        """
+        top_score = all_hits[0][1] if all_hits else 0.0
+        if top_score < self.config.refuse_score:
+            return [], True
+        context = [(chunk, score) for chunk, score in all_hits if score >= self.config.min_score]
+        return context, not context
+
+    def retrieve(self, question: str) -> tuple[list[tuple[Chunk, float]], bool]:
+        """Busca os TOP_K trechos e devolve (trechos de contexto, recusado)."""
         vector = self.embedder.embed([question])[0]
-        hits = self.store.query(vector, top_k=self.config.top_k)
-        return [(chunk, score) for chunk, score in hits if score >= self.config.min_score]
+        return self.select(self.store.query(vector, top_k=self.config.top_k))
 
     def params(self) -> dict[str, Any]:
         """Parâmetros da consulta exibidos no painel de debug."""
@@ -70,12 +83,13 @@ class RAGPipeline:
             "chunk_size": c.chunk_size,
             "chunk_overlap": c.chunk_overlap,
             "top_k": c.top_k,
+            "refuse_score": c.refuse_score,
             "min_score": c.min_score,
             "temperature": None,
         }
 
     def ask(self, question: str, debug: bool = False) -> dict[str, Any]:
-        """Responde no contrato de `docs/DATA_MODEL.md`; sem fontes, recusa sem chamar o LLM.
+        """Responde no contrato de `docs/DATA_MODEL.md`; se recusar, não chama o LLM.
 
         Com `debug=True` inclui a chave `debug` (parâmetros, todos os trechos buscados,
         prompt enviado e tempo de cada etapa); sem ela o retorno não muda.
@@ -85,13 +99,13 @@ class RAGPipeline:
         t_embed = time.perf_counter()
         all_hits = self.store.query(vector, top_k=self.config.top_k)
         t_search = time.perf_counter()
-        hits = [(chunk, score) for chunk, score in all_hits if score >= self.config.min_score]
+        hits, refused = self.select(all_hits)
 
         answer = ""
         tokens = {"prompt": 0, "completion": 0}
         messages: list[Message] = []
         generation_ms = 0
-        if hits:
+        if not refused:
             messages = build_messages(question, hits)
             t_gen = time.perf_counter()
             answer, usage = self.llm.generate(messages)
@@ -103,7 +117,7 @@ class RAGPipeline:
 
         result: dict[str, Any] = {
             "answer": answer,
-            "refused": not hits,
+            "refused": refused,
             "sources": [
                 {
                     "doc": chunk.doc,
@@ -126,8 +140,9 @@ class RAGPipeline:
                         "excerpt": chunk.text[:DEBUG_EXCERPT_CHARS],
                         "score": round(score, 4),
                         "passed": score >= self.config.min_score,
+                        "used_for_refuse_check": i == 0,
                     }
-                    for chunk, score in all_hits
+                    for i, (chunk, score) in enumerate(all_hits)
                 ],
                 "prompt": {"system": messages[0]["content"], "user": messages[1]["content"]}
                 if messages
