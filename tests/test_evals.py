@@ -2,21 +2,26 @@
 
 import json
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from openai import RateLimitError
 
+import rag_rh.evals.run as run_module
+from rag_rh.config import Settings
 from rag_rh.evals.run import (
     citation_ok,
     compute_metrics,
     hit_at_k,
+    judge,
     main,
     parse_judge_score,
     percentile,
     safe_name,
     with_retry,
 )
+from rag_rh.providers import get_providers
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
@@ -147,3 +152,56 @@ def test_run_fake_with_label(tmp_path: Path) -> None:
     assert main(args + questions) == 0
     assert len(list(tmp_path.glob("eval-*-fake-min068.md"))) == 1
     assert not list(tmp_path.glob("eval-*-fake.md"))
+
+
+def test_judge_uses_temperature_zero() -> None:
+    """O juiz chama o LLM com temperature=0."""
+    llm = MagicMock()
+    llm.generate.return_value = ("4", {"prompt_tokens": 10, "completion_tokens": 1})
+    item = {"question": "q", "reference_answer": "r", "should_refuse": False}
+    verdict = judge(llm, item, "resposta", refused=False)
+
+    assert verdict["score"] == 4
+    assert llm.generate.call_args.kwargs == {"temperature": 0.0}
+
+
+def test_judge_model_creates_separate_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--judge-model cria um LLM separado para o juiz; a resposta continua no --model."""
+    models: list[str] = []
+
+    def recording(settings: Settings) -> tuple[object, object]:
+        models.append(settings.llm_model)
+        return get_providers(settings)
+
+    monkeypatch.setattr(run_module, "get_providers", recording)
+    args = ["--provider", "fake", "--model", "resposta-3b", "--judge-model", "juiz-7b"]
+    args += ["--out-dir", str(tmp_path), "--questions", str(DATA_DIR / "evals" / "questions.jsonl")]
+    assert main(args) == 0
+
+    assert models == ["resposta-3b", "juiz-7b"]
+    (md,) = tmp_path.glob("eval-*-resposta-3b.md")
+    text = md.read_text(encoding="utf-8")
+    assert "- model: resposta-3b" in text and "- judge_model: juiz-7b" in text
+    assert "- temperature (geração e juiz): 0.0" in text
+    data = json.loads(md.with_suffix(".json").read_text(encoding="utf-8"))
+    assert data["judge_model"] == "juiz-7b"
+
+
+def test_without_judge_model_reuses_answer_llm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sem --judge-model o juiz é o próprio modelo de resposta (um só provedor)."""
+    models: list[str] = []
+
+    def recording(settings: Settings) -> tuple[object, object]:
+        models.append(settings.llm_model)
+        return get_providers(settings)
+
+    monkeypatch.setattr(run_module, "get_providers", recording)
+    args = ["--provider", "fake", "--out-dir", str(tmp_path)]
+    args += ["--questions", str(DATA_DIR / "evals" / "questions.jsonl")]
+    assert main(args) == 0
+    assert models == ["fake"]
+    assert "- judge_model: fake" in next(tmp_path.glob("*.md")).read_text(encoding="utf-8")

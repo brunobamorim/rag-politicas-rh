@@ -24,12 +24,14 @@ from rag_rh.ingest import chunk_all
 from rag_rh.providers import get_providers
 from rag_rh.providers.base import LLMProvider
 from rag_rh.rag import RAGPipeline
+from rag_rh.rag.pipeline import GENERATION_TEMPERATURE
 from rag_rh.store import ChromaStore
 
 HIT_K = 3
 MAX_ATTEMPTS = 3
 RETRY_WAIT_S = 5.0
 PAUSE_REAL_S = 1.0
+JUDGE_TEMPERATURE = 0.0
 RETRYABLE_ERRORS = (RateLimitError, APITimeoutError, APIConnectionError)
 JUDGE_PROMPT = (
     "Nota de 1 a 5: a resposta {answer} responde corretamente a {question} "
@@ -75,7 +77,8 @@ def judge(llm: LLMProvider, item: dict[str, Any], answer: str, refused: bool) ->
         question=json.dumps(item["question"], ensure_ascii=False),
         reference=json.dumps(item["reference_answer"], ensure_ascii=False),
     )
-    text, usage = with_retry(lambda: llm.generate([{"role": "user", "content": prompt}]))
+    messages = [{"role": "user", "content": prompt}]
+    text, usage = with_retry(lambda: llm.generate(messages, temperature=JUDGE_TEMPERATURE))
     tokens = int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0))
     return {"score": parse_judge_score(text), "raw": text.strip(), "tokens": tokens}
 
@@ -113,8 +116,10 @@ def ask_like_api(pipeline: RAGPipeline, question: str) -> dict[str, Any]:
     return with_retry(lambda: pipeline.ask(question))
 
 
-def evaluate_item(pipeline: RAGPipeline, llm: LLMProvider, item: dict[str, Any]) -> dict[str, Any]:
-    """Pergunta, mede e julga um item do dataset; erro vira registro em vez de abortar."""
+def evaluate_item(
+    pipeline: RAGPipeline, judge_llm: LLMProvider, item: dict[str, Any]
+) -> dict[str, Any]:
+    """Pergunta (pipeline), julga (`judge_llm`) e mede um item; erro vira registro."""
     row: dict[str, Any] = {
         k: item.get(k) for k in ("id", "question", "expected_doc", "expected_section")
     }
@@ -128,7 +133,7 @@ def evaluate_item(pipeline: RAGPipeline, llm: LLMProvider, item: dict[str, Any])
             latency_ms=result["latency_ms"],
             tokens=result["tokens"],
         )
-        verdict = judge(llm, item, result["answer"], result["refused"])
+        verdict = judge(judge_llm, item, result["answer"], result["refused"])
         answerable = not row["should_refuse"]
         row.update(
             hit_at_3=hit_at_k(result["sources"], item["expected_doc"]) if answerable else None,
@@ -214,7 +219,12 @@ def _fmt(value: Any) -> str:
 
 
 def render_markdown(
-    model: str, day: str, metrics: dict[str, Any], rows: list[dict[str, Any]], config: Settings
+    model: str,
+    day: str,
+    metrics: dict[str, Any],
+    rows: list[dict[str, Any]],
+    config: Settings,
+    judge_model: str | None = None,
 ) -> str:
     """Monta o relatório markdown."""
     lines = [
@@ -256,6 +266,8 @@ def render_markdown(
         f"- refuse_score: {config.refuse_score}",
         f"- min_score: {config.min_score}",
         f"- model: {model}",
+        f"- judge_model: {judge_model or model}",
+        f"- temperature (geração e juiz): {GENERATION_TEMPERATURE}",
         f"- embedding_model: {config.embedding_model or 'fake'}",
         f"- llm_provider: {config.llm_provider}",
         "",
@@ -285,11 +297,20 @@ def run(
     pause_s: float = 0.0,
     day: str | None = None,
     label: str = "",
+    judge_model: str | None = None,
 ) -> tuple[Path, Path, dict[str, Any]]:
-    """Ingere num Chroma temporário, roda as perguntas em sequência e grava os relatórios."""
+    """Ingere num Chroma temporário, roda as perguntas em sequência e grava os relatórios.
+
+    `judge_model` (ex.: qwen2.5:7b) cria um LLM separado para o juiz, com o mesmo
+    provedor, base_url e chave; sem ele o juiz é o próprio modelo de resposta.
+    """
     day = day or date.today().isoformat()
     model = settings.llm_model or settings.llm_provider
     llm, embedder = get_providers(settings)
+    judge_llm = llm
+    if judge_model and judge_model != model:
+        judge_llm, _ = get_providers(settings.model_copy(update={"llm_model": judge_model}))
+    judge_name = judge_model or model
     questions = load_questions(questions_path)
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -302,7 +323,7 @@ def run(
         for i, item in enumerate(questions):
             if i and pause_s:
                 time.sleep(pause_s)
-            row = evaluate_item(pipeline, llm, item)
+            row = evaluate_item(pipeline, judge_llm, item)
             status = row.get("error") or f"nota={row['llm_judge_score']}"
             print(f"[{i + 1}/{len(questions)}] {item['id']} {status}", flush=True)
             rows.append(row)
@@ -312,8 +333,16 @@ def run(
     stem = f"eval-{day}-{safe_name(model)}" + (f"-{safe_name(label)}" if label else "")
     md_path = out_dir / f"{stem}.md"
     json_path = out_dir / f"{stem}.json"
-    md_path.write_text(render_markdown(model, day, metrics, rows, settings), encoding="utf-8")
-    payload = {"model": model, "date": day, "metrics": metrics, "rows": rows}
+    md_path.write_text(
+        render_markdown(model, day, metrics, rows, settings, judge_name), encoding="utf-8"
+    )
+    payload = {
+        "model": model,
+        "judge_model": judge_name,
+        "date": day,
+        "metrics": metrics,
+        "rows": rows,
+    }
     json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return md_path, json_path, metrics
 
@@ -326,6 +355,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--questions", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=Path("reports"))
     parser.add_argument("--label", default="", help="sufixo do arquivo (ex.: min068)")
+    parser.add_argument(
+        "--judge-model", default=None, help="modelo do juiz (padrão: o mesmo de --model)"
+    )
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -334,7 +366,12 @@ def main(argv: list[str] | None = None) -> int:
     questions = args.questions or Path(settings.data_dir) / "evals" / "questions.jsonl"
     pause = PAUSE_REAL_S if args.provider == "real" else 0.0
     md_path, json_path, metrics = run(
-        settings, questions, args.out_dir, pause_s=pause, label=args.label
+        settings,
+        questions,
+        args.out_dir,
+        pause_s=pause,
+        label=args.label,
+        judge_model=args.judge_model,
     )
     print(json.dumps(metrics, ensure_ascii=False))
     print(f"Relatórios: {md_path} e {json_path}")
