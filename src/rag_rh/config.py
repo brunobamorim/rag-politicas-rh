@@ -29,7 +29,8 @@ class Settings(BaseSettings):
     vector_store: str = "chroma"
     chroma_dir: str = "./chroma_data"
     top_k: int = 4
-    min_score: float = 0.35
+    refuse_score: float = 0.68  # recusa se o melhor trecho (top-1) ficar ABAIXO deste valor
+    min_score: float = 0.35  # filtra os trechos enviados ao LLM como contexto
     chunk_size: int = 800
     chunk_overlap: int = 100
 
