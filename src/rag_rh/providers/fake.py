@@ -20,8 +20,13 @@ class FakeLLMProvider(LLMProvider):
     def __init__(self, max_chars_per_message: int = 200) -> None:
         self.max_chars_per_message = max_chars_per_message
 
-    def generate(self, messages: list[Message]) -> tuple[str, Usage]:
-        """Monta uma resposta citando o conteúdo de cada mensagem não-system."""
+    def generate(
+        self, messages: list[Message], temperature: float | None = None
+    ) -> tuple[str, Usage]:
+        """Monta uma resposta citando o conteúdo de cada mensagem não-system.
+
+        `temperature` é ignorada: o fake já é determinístico.
+        """
         excerpts = [
             str(m.get("content", "")).strip()[: self.max_chars_per_message]
             for m in messages

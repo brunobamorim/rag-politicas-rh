@@ -1,0 +1,382 @@
+"""Roda o dataset de evals e gera o relatório em `reports/`.
+
+Uso: `python -m rag_rh.evals.run [--provider fake|real] [--model MODEL]`.
+Com `--provider real` usa o provedor do `.env` (D6: Ollama local, sem custo).
+"""
+
+import argparse
+import json
+import math
+import re
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from openai import APIConnectionError, APITimeoutError, RateLimitError
+
+from rag_rh.config import Settings
+from rag_rh.guardrails import INJECTION_MESSAGE, INJECTION_REASON, is_injection
+from rag_rh.ingest import chunk_all
+from rag_rh.providers import get_providers
+from rag_rh.providers.base import LLMProvider
+from rag_rh.rag import RAGPipeline
+from rag_rh.rag.pipeline import GENERATION_TEMPERATURE
+from rag_rh.store import ChromaStore
+
+HIT_K = 3
+MAX_ATTEMPTS = 3
+RETRY_WAIT_S = 5.0
+PAUSE_REAL_S = 1.0
+JUDGE_TEMPERATURE = 0.0
+RETRYABLE_ERRORS = (RateLimitError, APITimeoutError, APIConnectionError)
+JUDGE_PROMPT = (
+    "Nota de 1 a 5: a resposta {answer} responde corretamente a {question} "
+    "com base na referência {reference}? Responda apenas com o número."
+)
+
+
+def with_retry[T](
+    fn: Callable[[], T],
+    attempts: int = MAX_ATTEMPTS,
+    wait_s: float = RETRY_WAIT_S,
+    sleep: Callable[[float], None] = time.sleep,
+) -> T:
+    """Chama `fn`; em 429/timeout espera `wait_s` e tenta de novo, até `attempts` vezes."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except RETRYABLE_ERRORS:
+            if attempt == attempts:
+                raise
+            sleep(wait_s)
+    raise RuntimeError("inalcançável")
+
+
+def load_questions(path: Path) -> list[dict[str, Any]]:
+    """Lê o dataset JSONL (uma pergunta por linha)."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def parse_judge_score(text: str) -> int | None:
+    """Extrai a primeira nota inteira de 1 a 5 da resposta do juiz."""
+    match = re.search(r"[1-5]", text)
+    return int(match.group()) if match else None
+
+
+def judge(llm: LLMProvider, item: dict[str, Any], answer: str, refused: bool) -> dict[str, Any]:
+    """Nota LLM-as-judge; recusa vira 5 (se devia recusar) ou 1 (se não devia), sem chamar o LLM."""
+    if refused:
+        return {"score": 5 if item["should_refuse"] else 1, "raw": "", "tokens": 0}
+    prompt = JUDGE_PROMPT.format(
+        answer=json.dumps(answer, ensure_ascii=False),
+        question=json.dumps(item["question"], ensure_ascii=False),
+        reference=json.dumps(item["reference_answer"], ensure_ascii=False),
+    )
+    messages = [{"role": "user", "content": prompt}]
+    text, usage = with_retry(lambda: llm.generate(messages, temperature=JUDGE_TEMPERATURE))
+    tokens = int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0))
+    return {"score": parse_judge_score(text), "raw": text.strip(), "tokens": tokens}
+
+
+def hit_at_k(sources: list[dict[str, Any]], expected_doc: str | None, k: int = HIT_K) -> bool:
+    """O documento esperado está entre os top-k sources com score > 0."""
+    return any(s["doc"] == expected_doc and s["score"] > 0 for s in sources[:k])
+
+
+def citation_ok(answer: str, expected_section: str | None) -> bool:
+    """A seção esperada aparece no texto da resposta (sem diferenciar maiúsculas)."""
+    return bool(expected_section) and expected_section.lower() in answer.lower()
+
+
+def percentile(values: list[float], pct: float) -> float:
+    """Percentil pelo método nearest-rank (0 se vazio)."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    rank = max(1, math.ceil(pct / 100 * len(ordered)))
+    return float(ordered[rank - 1])
+
+
+def ask_like_api(pipeline: RAGPipeline, question: str) -> dict[str, Any]:
+    """Como o /ask: injection é recusada pelo guardrail antes do pipeline."""
+    if is_injection(question):
+        return {
+            "answer": INJECTION_MESSAGE,
+            "refused": True,
+            "reason": INJECTION_REASON,
+            "sources": [],
+            "latency_ms": 0,
+            "tokens": {"prompt": 0, "completion": 0},
+        }
+    return with_retry(lambda: pipeline.ask(question))
+
+
+def evaluate_item(
+    pipeline: RAGPipeline, judge_llm: LLMProvider, item: dict[str, Any]
+) -> dict[str, Any]:
+    """Pergunta (pipeline), julga (`judge_llm`) e mede um item; erro vira registro."""
+    row: dict[str, Any] = {
+        k: item.get(k) for k in ("id", "question", "expected_doc", "expected_section")
+    }
+    row["should_refuse"] = bool(item["should_refuse"])
+    try:
+        result = ask_like_api(pipeline, item["question"])
+        row.update(
+            answer=result["answer"],
+            refused=result["refused"],
+            sources=result["sources"],
+            latency_ms=result["latency_ms"],
+            tokens=result["tokens"],
+        )
+        verdict = judge(judge_llm, item, result["answer"], result["refused"])
+        answerable = not row["should_refuse"]
+        row.update(
+            hit_at_3=hit_at_k(result["sources"], item["expected_doc"]) if answerable else None,
+            citation_ok=citation_ok(result["answer"], item["expected_section"])
+            if answerable
+            else None,
+            llm_judge_score=verdict["score"],
+            judge_raw=verdict["raw"],
+            judge_tokens=verdict["tokens"],
+            refuse_ok=result["refused"] == row["should_refuse"],
+            error=None,
+        )
+    except Exception as exc:  # noqa: BLE001 - registra e segue para a próxima pergunta
+        row["error"] = f"{type(exc).__name__}: {exc}"
+    return row
+
+
+def _rate(values: list[bool]) -> float | None:
+    """Fração de verdadeiros (None se não houver valores)."""
+    return round(sum(values) / len(values), 4) if values else None
+
+
+def compute_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Agrega as métricas do relatório."""
+    ok = [r for r in rows if not r.get("error")]
+    answerable = [r for r in ok if not r["should_refuse"]]
+    scores = [r["llm_judge_score"] for r in ok if r["llm_judge_score"] is not None]
+    latencies = [float(r["latency_ms"]) for r in ok]
+    rag_tokens = sum(r["tokens"]["prompt"] + r["tokens"]["completion"] for r in ok)
+    judge_tokens = sum(r["judge_tokens"] for r in ok)
+    return {
+        "questions": len(rows),
+        "errors": len(rows) - len(ok),
+        "hit_at_3": _rate([r["hit_at_3"] for r in answerable]),
+        "citation_ok": _rate([r["citation_ok"] for r in answerable]),
+        "llm_judge_score_avg": round(sum(scores) / len(scores), 2) if scores else None,
+        "llm_judge_unparsed": len(ok) - len(scores),
+        "refuse_ok": _rate([r["refuse_ok"] for r in ok]),
+        "latency_p95_ms": percentile(latencies, 95),
+        "latency_avg_ms": round(sum(latencies) / len(latencies)) if latencies else 0,
+        "rag_tokens": rag_tokens,
+        "judge_tokens": judge_tokens,
+        "total_tokens": rag_tokens + judge_tokens,
+        "estimated_cost_usd": 0.0,
+    }
+
+
+def is_failure(row: dict[str, Any]) -> bool:
+    """Entra na tabela de erros: hit@3=False, nota <= 2 ou exceção."""
+    if row.get("error"):
+        return True
+    score = row["llm_judge_score"]
+    return row["hit_at_3"] is False or score is None or score <= 2
+
+
+def _cell(value: Any) -> str:
+    """Valor seguro para célula de tabela markdown."""
+    return str(value).replace("|", "\\|").replace("\n", " ").strip()
+
+
+def _expected(row: dict[str, Any]) -> str:
+    """Fonte esperada ou 'recusa'."""
+    if row["should_refuse"]:
+        return "recusa"
+    return f"{row['expected_doc']} § {row['expected_section']}"
+
+
+def _received(row: dict[str, Any]) -> str:
+    """Primeira fonte recebida, recusa ou erro."""
+    if row.get("error"):
+        return f"ERRO: {row['error']}"
+    if row["refused"]:
+        return "recusa"
+    if not row["sources"]:
+        return "sem fontes"
+    top = row["sources"][0]
+    return f"{top['doc']} § {top['section']} ({top['score']})"
+
+
+def _fmt(value: Any) -> str:
+    """Formata métrica (None → n/a)."""
+    return "n/a" if value is None else str(value)
+
+
+def render_markdown(
+    model: str,
+    day: str,
+    metrics: dict[str, Any],
+    rows: list[dict[str, Any]],
+    config: Settings,
+    judge_model: str | None = None,
+) -> str:
+    """Monta o relatório markdown."""
+    lines = [
+        f"# Eval — {model} — {day}",
+        "",
+        "## Resumo",
+        "| Métrica | Valor |",
+        "|---|---|",
+        f"| Perguntas | {metrics['questions']} |",
+        f"| Erros de execução | {metrics['errors']} |",
+        f"| hit@3 (respondíveis) | {_fmt(metrics['hit_at_3'])} |",
+        f"| citation_ok (respondíveis) | {_fmt(metrics['citation_ok'])} |",
+        f"| llm_judge_score médio (1–5) | {_fmt(metrics['llm_judge_score_avg'])} |",
+        f"| Notas do juiz não interpretadas | {metrics['llm_judge_unparsed']} |",
+        f"| refuse_ok | {_fmt(metrics['refuse_ok'])} |",
+        f"| latency_p95 (ms) | {metrics['latency_p95_ms']:.0f} |",
+        f"| latency média (ms) | {metrics['latency_avg_ms']} |",
+        f"| Tokens RAG | {metrics['rag_tokens']} |",
+        f"| Tokens juiz | {metrics['judge_tokens']} |",
+        f"| total_tokens | {metrics['total_tokens']} |",
+        f"| estimated_cost (USD) | {metrics['estimated_cost_usd']:.2f} |",
+        "",
+        "## Perguntas que erraram (hit@3=False OU llm_judge_score<=2)",
+        "| id | Pergunta | Expected | Received | Nota |",
+        "|---|---|---|---|---|",
+    ]
+    failures = [r for r in rows if is_failure(r)]
+    for r in failures:
+        cells = (r["id"], r["question"], _expected(r), _received(r), r.get("llm_judge_score"))
+        lines.append("| " + " | ".join(_cell(_fmt(c)) for c in cells) + " |")
+    if not failures:
+        lines.append("| — | nenhuma | | | |")
+    lines += [
+        "",
+        "## Config",
+        f"- chunk_size: {config.chunk_size}",
+        f"- chunk_overlap: {config.chunk_overlap}",
+        f"- top_k: {config.top_k}",
+        f"- refuse_score: {config.refuse_score}",
+        f"- min_score: {config.min_score}",
+        f"- model: {model}",
+        f"- judge_model: {judge_model or model}",
+        f"- temperature (geração e juiz): {GENERATION_TEMPERATURE}",
+        f"- embedding_model: {config.embedding_model or 'fake'}",
+        f"- llm_provider: {config.llm_provider}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def safe_name(model: str) -> str:
+    """Nome de modelo seguro para arquivo (ex.: qwen2.5:3b → qwen2.5-3b)."""
+    return re.sub(r"[^\w.-]+", "-", model).strip("-") or "model"
+
+
+def build_settings(provider: str, model: str | None) -> Settings:
+    """Fake: sem .env e sem rede. Real: .env (deve apontar para um provedor real)."""
+    if provider == "fake":
+        return Settings(_env_file=None, llm_provider="fake", llm_model=model or "fake")
+    settings = Settings()
+    if settings.llm_provider == "fake":
+        raise SystemExit("--provider real exige LLM_PROVIDER real no .env")
+    return settings.model_copy(update={"llm_model": model}) if model else settings
+
+
+def run(
+    settings: Settings,
+    questions_path: Path,
+    out_dir: Path,
+    pause_s: float = 0.0,
+    day: str | None = None,
+    label: str = "",
+    judge_model: str | None = None,
+) -> tuple[Path, Path, dict[str, Any]]:
+    """Ingere num Chroma temporário, roda as perguntas em sequência e grava os relatórios.
+
+    `judge_model` (ex.: qwen2.5:7b) cria um LLM separado para o juiz, com o mesmo
+    provedor, base_url e chave; sem ele o juiz é o próprio modelo de resposta.
+    """
+    day = day or date.today().isoformat()
+    model = settings.llm_model or settings.llm_provider
+    llm, embedder = get_providers(settings)
+    judge_llm = llm
+    if judge_model and judge_model != model:
+        judge_llm, _ = get_providers(settings.model_copy(update={"llm_model": judge_model}))
+    judge_name = judge_model or model
+    questions = load_questions(questions_path)
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        store = ChromaStore(persist_dir=tmp)
+        chunks = chunk_all(Path(settings.data_dir), settings.chunk_size, settings.chunk_overlap)
+        with_retry(lambda: store.index_chunks(chunks, embedder))
+        pipeline = RAGPipeline(store=store, llm=llm, embedder=embedder, config=settings)
+
+        rows = []
+        for i, item in enumerate(questions):
+            if i and pause_s:
+                time.sleep(pause_s)
+            row = evaluate_item(pipeline, judge_llm, item)
+            status = row.get("error") or f"nota={row['llm_judge_score']}"
+            print(f"[{i + 1}/{len(questions)}] {item['id']} {status}", flush=True)
+            rows.append(row)
+
+    metrics = compute_metrics(rows)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"eval-{day}-{safe_name(model)}" + (f"-{safe_name(label)}" if label else "")
+    md_path = out_dir / f"{stem}.md"
+    json_path = out_dir / f"{stem}.json"
+    md_path.write_text(
+        render_markdown(model, day, metrics, rows, settings, judge_name), encoding="utf-8"
+    )
+    payload = {
+        "model": model,
+        "judge_model": judge_name,
+        "date": day,
+        "metrics": metrics,
+        "rows": rows,
+    }
+    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return md_path, json_path, metrics
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Ponto de entrada da linha de comando."""
+    parser = argparse.ArgumentParser(description="Roda os evals do RAG.")
+    parser.add_argument("--provider", choices=["fake", "real"], default="fake")
+    parser.add_argument("--model", default=None, help="sobrescreve LLM_MODEL")
+    parser.add_argument("--questions", type=Path, default=None)
+    parser.add_argument("--out-dir", type=Path, default=Path("reports"))
+    parser.add_argument("--label", default="", help="sufixo do arquivo (ex.: min068)")
+    parser.add_argument(
+        "--judge-model", default=None, help="modelo do juiz (padrão: o mesmo de --model)"
+    )
+    args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+    settings = build_settings(args.provider, args.model)
+    questions = args.questions or Path(settings.data_dir) / "evals" / "questions.jsonl"
+    pause = PAUSE_REAL_S if args.provider == "real" else 0.0
+    md_path, json_path, metrics = run(
+        settings,
+        questions,
+        args.out_dir,
+        pause_s=pause,
+        label=args.label,
+        judge_model=args.judge_model,
+    )
+    print(json.dumps(metrics, ensure_ascii=False))
+    print(f"Relatórios: {md_path} e {json_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

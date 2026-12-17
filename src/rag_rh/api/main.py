@@ -23,7 +23,7 @@ from rag_rh.guardrails import (
     validate_question,
 )
 from rag_rh.ingest import chunk_all
-from rag_rh.providers import EmbeddingProvider, get_providers
+from rag_rh.providers import get_providers
 from rag_rh.rag import RAGPipeline
 from rag_rh.store import ChromaStore
 
@@ -99,24 +99,6 @@ class HealthResponse(BaseModel):
     chunks: int
 
 
-def ingest_policies(config: Settings, store: ChromaStore, embedder: EmbeddingProvider) -> int:
-    """Indexa `DATA_DIR/policies/*.md` (upsert idempotente) e devolve o total de chunks."""
-    chunks = chunk_all(Path(config.data_dir), config.chunk_size, config.chunk_overlap)
-    store.index_chunks(chunks, embedder)
-    return len(chunks)
-
-
-def auto_ingest_if_empty(config: Settings, store: ChromaStore, embedder: EmbeddingProvider) -> None:
-    """Com AUTO_INGEST=true e índice vazio, indexa na subida; falha não derruba a API."""
-    if not config.auto_ingest or store.count() > 0:
-        return
-    try:
-        total = ingest_policies(config, store, embedder)
-        logger.info("auto_ingest", extra={"payload": {"chunks": total}})
-    except Exception as exc:  # noqa: BLE001 - provedor fora do ar: sobe assim mesmo (POST /ingest depois)
-        logger.exception("auto_ingest falhou: %s", type(exc).__name__)
-
-
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Cria a aplicação; store, provedores e pipeline são montados no lifespan."""
 
@@ -129,7 +111,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.store = store
         app.state.embedder = embedder
         app.state.pipeline = RAGPipeline(store=store, llm=llm, embedder=embedder, config=config)
-        auto_ingest_if_empty(config, store, embedder)
         yield
 
     app = FastAPI(title="RAG Políticas de RH", lifespan=lifespan)
@@ -166,7 +147,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def ingest(request: Request) -> IngestResponse:
         """(Re)indexa as políticas de `DATA_DIR/policies` (upsert idempotente)."""
         state = request.app.state
-        return IngestResponse(chunks=ingest_policies(state.config, state.store, state.embedder))
+        config: Settings = state.config
+        chunks = chunk_all(Path(config.data_dir), config.chunk_size, config.chunk_overlap)
+        state.store.index_chunks(chunks, state.embedder)
+        return IngestResponse(chunks=len(chunks))
 
     @app.post("/ask", response_model=AskResponse, response_model_exclude_none=True)
     def ask(body: AskRequest, request: Request) -> AskResponse | JSONResponse:

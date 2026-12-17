@@ -23,9 +23,12 @@ class OpenAICompatLLMProvider(LLMProvider):
         """Cria o provedor a partir da configuração."""
         return cls(OpenAI(api_key=api_key, base_url=base_url or None), model)
 
-    def generate(self, messages: list[Message]) -> tuple[str, Usage]:
-        """Chama chat.completions e devolve (texto, uso)."""
-        response = self.client.chat.completions.create(model=self.model, messages=messages)
+    def generate(
+        self, messages: list[Message], temperature: float | None = None
+    ) -> tuple[str, Usage]:
+        """Chama chat.completions e devolve (texto, uso); `temperature=None` omite o parâmetro."""
+        extra: dict[str, float] = {} if temperature is None else {"temperature": temperature}
+        response = self.client.chat.completions.create(model=self.model, messages=messages, **extra)
         text = response.choices[0].message.content or ""
         return text, _usage_to_dict(response.usage)
 

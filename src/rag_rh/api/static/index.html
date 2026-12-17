@@ -222,11 +222,16 @@
 
   function refusalReason(debug) {
     const chunks = debug.all_chunks || [];
-    const minScore = (debug.params || {}).min_score;
+    const p = debug.params || {};
     if (!chunks.length) return "Recusada: a busca não retornou nenhum trecho.";
-    if (chunks.some((c) => c.passed)) return "";
     const best = Math.max(...chunks.map((c) => Number(c.score)));
-    return `Recusada: nenhum trecho atingiu o min_score ${minScore} (maior score: ${best.toFixed(2)}).`;
+    if (p.refuse_score !== undefined && best < p.refuse_score) {
+      return `Recusada: o melhor trecho (score ${best.toFixed(2)}) ficou abaixo do refuse_score ${p.refuse_score}.`;
+    }
+    if (!chunks.some((c) => c.passed)) {
+      return `Recusada: nenhum trecho atingiu o min_score ${p.min_score} (maior score: ${best.toFixed(2)}).`;
+    }
+    return "";
   }
 
   function renderDebug(debug, refused) {
@@ -237,7 +242,8 @@
     const p = debug.params || {};
     $("debug-params").replaceChildren(...tableRows([
       ["model", p.model], ["embedding_model", p.embedding_model], ["chunk_size", p.chunk_size],
-      ["overlap", p.chunk_overlap], ["top_k", p.top_k], ["min_score", p.min_score],
+      ["overlap", p.chunk_overlap], ["top_k", p.top_k],
+      ["refuse_score", p.refuse_score], ["min_score", p.min_score],
     ]));
     const chunks = (debug.all_chunks || []).map((c) => {
       const item = el("li", null, "chunk " + (c.passed ? "passed" : "discarded"));

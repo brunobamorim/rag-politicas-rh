@@ -110,3 +110,25 @@ def test_factory_builds_real_clients_without_network(provider: str, expected: ty
     llm, _ = get_providers(settings)
     assert isinstance(llm, expected)
     assert llm.model == "modelo-x"
+
+
+@pytest.mark.parametrize(("temperature", "expected"), [(0.0, {"temperature": 0.0}), (None, {})])
+def test_openai_compat_generate_temperature(temperature: float | None, expected: dict) -> None:
+    """temperature é repassada ao create; None omite o parâmetro."""
+    client = MagicMock()
+    client.chat.completions.create.return_value = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))], usage=None
+    )
+    provider = OpenAICompatLLMProvider(client=client, model="modelo-x")
+    provider.generate([{"role": "user", "content": "oi"}], temperature=temperature)
+
+    kwargs = client.chat.completions.create.call_args.kwargs
+    assert {k: v for k, v in kwargs.items() if k == "temperature"} == expected
+    assert kwargs["model"] == "modelo-x"
+
+
+def test_fake_generate_ignores_temperature() -> None:
+    """O fake aceita temperature e devolve o mesmo texto."""
+    llm = FakeLLMProvider()
+    messages = [{"role": "user", "content": "oi"}]
+    assert llm.generate(messages, temperature=0.0) == llm.generate(messages)
