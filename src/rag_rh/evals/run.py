@@ -283,6 +283,7 @@ def run(
     out_dir: Path,
     pause_s: float = 0.0,
     day: str | None = None,
+    label: str = "",
 ) -> tuple[Path, Path, dict[str, Any]]:
     """Ingere num Chroma temporário, roda as perguntas em sequência e grava os relatórios."""
     day = day or date.today().isoformat()
@@ -307,7 +308,7 @@ def run(
 
     metrics = compute_metrics(rows)
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"eval-{day}-{safe_name(model)}"
+    stem = f"eval-{day}-{safe_name(model)}" + (f"-{safe_name(label)}" if label else "")
     md_path = out_dir / f"{stem}.md"
     json_path = out_dir / f"{stem}.json"
     md_path.write_text(render_markdown(model, day, metrics, rows, settings), encoding="utf-8")
@@ -323,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default=None, help="sobrescreve LLM_MODEL")
     parser.add_argument("--questions", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=Path("reports"))
+    parser.add_argument("--label", default="", help="sufixo do arquivo (ex.: min068)")
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -330,7 +332,9 @@ def main(argv: list[str] | None = None) -> int:
     settings = build_settings(args.provider, args.model)
     questions = args.questions or Path(settings.data_dir) / "evals" / "questions.jsonl"
     pause = PAUSE_REAL_S if args.provider == "real" else 0.0
-    md_path, json_path, metrics = run(settings, questions, args.out_dir, pause_s=pause)
+    md_path, json_path, metrics = run(
+        settings, questions, args.out_dir, pause_s=pause, label=args.label
+    )
     print(json.dumps(metrics, ensure_ascii=False))
     print(f"Relatórios: {md_path} e {json_path}")
     return 0

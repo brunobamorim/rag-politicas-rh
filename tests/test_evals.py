@@ -138,3 +138,12 @@ def test_run_fake_end_to_end(tmp_path: Path) -> None:
     assert data["metrics"]["questions"] == 22 and data["metrics"]["errors"] == 0
     injection = next(r for r in data["rows"] if r["id"] == "q22")
     assert injection["refused"] is True and injection["refuse_ok"] is True
+
+
+def test_run_fake_with_label(tmp_path: Path) -> None:
+    """--label vira sufixo do arquivo e não sobrescreve o relatório sem label."""
+    args = ["--provider", "fake", "--out-dir", str(tmp_path), "--label", "min068"]
+    questions = ["--questions", str(DATA_DIR / "evals" / "questions.jsonl")]
+    assert main(args + questions) == 0
+    assert len(list(tmp_path.glob("eval-*-fake-min068.md"))) == 1
+    assert not list(tmp_path.glob("eval-*-fake.md"))
