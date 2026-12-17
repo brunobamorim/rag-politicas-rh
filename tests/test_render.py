@@ -110,8 +110,11 @@ def test_render_dockerfile_env_and_user(dockerfile: str) -> None:
     """AUTO_INGEST ligado, debug desligado, OpenRouter, imagem slim e usuário não-root."""
     assert "python:3.12-slim" in dockerfile
     assert "AUTO_INGEST=true" in dockerfile
-    assert "DEBUG_ENABLED=false" in dockerfile
+    assert "INGEST_ENABLED=false" in dockerfile
+    assert "DEBUG_ENABLED=true" in dockerfile
     assert "LLM_PROVIDER=openrouter" in dockerfile
+    assert "REFUSE_SCORE=0.32" in dockerfile
+    assert "MIN_SCORE=0.25" in dockerfile
     assert "\nUSER app" in dockerfile
 
 
@@ -286,6 +289,17 @@ def test_health_exposes_ingest_enabled(tmp_path: Path) -> None:
     with TestClient(create_app(settings)) as client:
         data = client.get("/health").json()
     assert data["ingest_enabled"] is False
+    assert "debug_enabled" in data
+
+
+def test_health_exposes_debug_enabled(tmp_path: Path) -> None:
+    """GET /health inclui debug_enabled para a UI esconder o checkbox de debug."""
+    settings_on = make_settings(tmp_path, debug_enabled=True, auto_ingest=False)
+    settings_off = make_settings(tmp_path, debug_enabled=False, auto_ingest=False)
+    with TestClient(create_app(settings_on)) as c:
+        assert c.get("/health").json()["debug_enabled"] is True
+    with TestClient(create_app(settings_off)) as c:
+        assert c.get("/health").json()["debug_enabled"] is False
 
 
 def test_default_embedding_model_is_nemotron35() -> None:

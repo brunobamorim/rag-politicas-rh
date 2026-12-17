@@ -101,6 +101,7 @@ class HealthResponse(BaseModel):
     status: str
     chunks: int
     ingest_enabled: bool
+    debug_enabled: bool
 
 
 def ingest_policies(config: Settings, store: ChromaStore, embedder: EmbeddingProvider) -> int:
@@ -186,6 +187,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status="ok",
             chunks=state.store.count(),
             ingest_enabled=state.config.ingest_enabled,
+            debug_enabled=state.config.debug_enabled,
         )
 
     @app.post("/ingest", response_model=IngestResponse)

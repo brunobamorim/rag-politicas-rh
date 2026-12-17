@@ -104,7 +104,7 @@
     <textarea id="question" maxlength="500" required
               placeholder="Ex.: Posso vender parte das minhas férias?"></textarea>
     <div class="actions">
-      <label class="toggle"><input type="checkbox" id="debug-toggle"> 🔍 Mostrar como cheguei na resposta</label>
+      <label id="debug-row" class="toggle"><input type="checkbox" id="debug-toggle"> 🔍 Mostrar como cheguei na resposta</label>
       <button type="submit" id="send">Enviar</button>
       <span class="hint">Ctrl + Enter envia</span>
     </div>
@@ -148,14 +148,19 @@
   const status = $("status"), result = $("result"), answerPanel = $("answer-panel");
 
   // Esconde o botão Reindexar se INGEST_ENABLED=false (modo produção)
+  // Esconde o checkbox de debug se DEBUG_ENABLED=false (modo produção sem debug)
   (async () => {
     try {
       const h = await fetch("/health");
       if (h.ok) {
         const data = await h.json();
         if (data.ingest_enabled === false) reindex.hidden = true;
+        if (data.debug_enabled === false) {
+          const debugRow = document.getElementById("debug-row");
+          if (debugRow) debugRow.hidden = true;
+        }
       }
-    } catch (_) { /* health indisponível: deixa botão visível */ }
+    } catch (_) { /* health indisponível: deixa botões visíveis */ }
   })();
 
   function setStatus(text) { status.textContent = text; }

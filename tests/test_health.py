@@ -15,7 +15,9 @@ def test_health_returns_ok(tmp_path: Path) -> None:
     with TestClient(create_app(settings)) as client:
         response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "chunks": 0, "ingest_enabled": True}
+    assert response.json() == {
+        "status": "ok", "chunks": 0, "ingest_enabled": True, "debug_enabled": False
+    }
 
 
 def test_settings_defaults_to_fake_provider(monkeypatch: pytest.MonkeyPatch) -> None:

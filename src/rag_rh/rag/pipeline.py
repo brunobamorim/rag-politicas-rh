@@ -11,7 +11,7 @@ from rag_rh.store.base import VectorStore
 SYSTEM_PROMPT = (
     "Você é o assistente de políticas de RH da Nortec Serviços S.A. "
     "Responda SOMENTE com base nos trechos abaixo. "
-    "Cite as fontes como [doc § seção]. "
+    "Cite as fontes usando o nome exato do arquivo e seção, ex.: [ferias.md § Abono pecuniário]. "
     "Se a informação não constar nos trechos, diga que não consta nas políticas."
 )
 
@@ -19,6 +19,24 @@ SYSTEM_PROMPT = (
 DEBUG_EXCERPT_CHARS = 200
 GENERATION_TEMPERATURE = 0.0  # respostas reprodutíveis (evals comparáveis entre execuções)
 SCORE_NOTE = "Score = similaridade de cosseno (0–1); não é probabilidade."
+_DOC_PLACEHOLDER = "[doc §"
+
+
+def fix_citation_placeholder(text: str, top_doc: str) -> str:
+    """Substitui o placeholder genérico '[doc §' pelo nome real do arquivo top-1.
+
+    Alguns modelos ignoram o exemplo do prompt e escrevem literalmente '[doc §
+    seção]'. Esta função corrige para '[<top_doc> § seção]' de forma idempotente
+    (não altera citações que já usam um nome de arquivo concreto).
+
+    Args:
+        text: texto gerado pelo LLM.
+        top_doc: nome do arquivo do trecho com maior score (ex.: "ferias.md").
+
+    Returns:
+        Texto com o placeholder substituído.
+    """
+    return text.replace(_DOC_PLACEHOLDER, f"[{top_doc} §")
 
 
 def _ms(since: float) -> int:
@@ -113,6 +131,10 @@ class RAGPipeline:
                 "prompt": int(usage.get("prompt_tokens", 0)),
                 "completion": int(usage.get("completion_tokens", 0)),
             }
+            # Corrige placeholder genérico "[doc §" que alguns modelos escrevem
+            # literalmente mesmo com exemplo concreto no prompt.
+            if hits:
+                answer = fix_citation_placeholder(answer, hits[0][0].doc)
 
         result: dict[str, Any] = {
             "answer": answer,

@@ -9,6 +9,7 @@ from rag_rh.config import Settings
 from rag_rh.ingest import chunk_all
 from rag_rh.providers import FakeEmbeddingProvider, FakeLLMProvider
 from rag_rh.rag import SYSTEM_PROMPT, RAGPipeline
+from rag_rh.rag.pipeline import fix_citation_placeholder
 from rag_rh.store import ChromaStore
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
@@ -54,8 +55,30 @@ def test_prompt_contains_retrieved_excerpts(store: ChromaStore) -> None:
 def test_system_prompt_rules() -> None:
     """Prompt de sistema traz as regras pedidas em português."""
     assert "Responda SOMENTE com base nos trechos abaixo." in SYSTEM_PROMPT
-    assert "[doc § seção]" in SYSTEM_PROMPT
+    assert "[ferias.md § Abono pecuniário]" in SYSTEM_PROMPT
     assert "não consta nas políticas" in SYSTEM_PROMPT
+
+
+def test_fix_citation_placeholder_replaces_generic() -> None:
+    """'[doc §' é substituído pelo nome real do arquivo top-1."""
+    text = "Sim, é permitido [doc § Abono pecuniário] conforme a política."
+    assert fix_citation_placeholder(text, "ferias.md") == (
+        "Sim, é permitido [ferias.md § Abono pecuniário] conforme a política."
+    )
+
+
+def test_fix_citation_placeholder_idempotent() -> None:
+    """Citações corretas (já com nome de arquivo) não são alteradas."""
+    text = "Veja [ferias.md § Abono pecuniário] e [beneficios.md § Plano de saúde]."
+    assert fix_citation_placeholder(text, "ferias.md") == text
+
+
+def test_fix_citation_placeholder_multiple_occurrences() -> None:
+    """Todas as ocorrências de '[doc §' são substituídas."""
+    text = "Ponto 1 [doc § A], ponto 2 [doc § B]."
+    assert fix_citation_placeholder(text, "licencas.md") == (
+        "Ponto 1 [licencas.md § A], ponto 2 [licencas.md § B]."
+    )
 
 
 def test_answer_follows_contract(store: ChromaStore) -> None:

@@ -1,5 +1,8 @@
-Dockerfile text eol=lf
-Dockerfile.* text eol=lf
-.dockerignore text eol=lf
-*.yml text eol=lf
-*.sh text eol=lf
+# Normaliza todos os arquivos de texto para LF no repositório (CRLF só no worktree Windows).
+* text=auto eol=lf
+
+# Binários: nunca tocar
+*.png binary
+*.jpg binary
+*.ico binary
+*.whl binary
