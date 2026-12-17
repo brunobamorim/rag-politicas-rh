@@ -1,4 +1,4 @@
-"""Aplicação FastAPI: /health, /ingest e /ask."""
+"""Aplicação FastAPI: /health, /ingest e /ask (com limite de perguntas por IP)."""
 
 import time
 from collections.abc import AsyncIterator
@@ -11,6 +11,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
+from slowapi import Limiter
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from rag_rh.config import Settings, get_settings
@@ -23,7 +26,7 @@ from rag_rh.guardrails import (
     validate_question,
 )
 from rag_rh.ingest import chunk_all
-from rag_rh.providers import get_providers
+from rag_rh.providers import EmbeddingProvider, get_providers
 from rag_rh.rag import RAGPipeline
 from rag_rh.store import ChromaStore
 
@@ -99,8 +102,37 @@ class HealthResponse(BaseModel):
     chunks: int
 
 
+def ingest_policies(config: Settings, store: ChromaStore, embedder: EmbeddingProvider) -> int:
+    """Indexa `DATA_DIR/policies/*.md` (upsert idempotente) e devolve o total de chunks."""
+    chunks = chunk_all(Path(config.data_dir), config.chunk_size, config.chunk_overlap)
+    store.index_chunks(chunks, embedder)
+    return len(chunks)
+
+
+def auto_ingest_if_empty(config: Settings, store: ChromaStore, embedder: EmbeddingProvider) -> None:
+    """Com AUTO_INGEST=true e índice vazio, indexa na subida; falha não derruba a API."""
+    if not config.auto_ingest or store.count() > 0:
+        return
+    try:
+        total = ingest_policies(config, store, embedder)
+        logger.info("auto_ingest", extra={"payload": {"chunks": total}})
+    except Exception as exc:  # noqa: BLE001 - provedor fora do ar: sobe assim mesmo (POST /ingest depois)
+        logger.exception("auto_ingest falhou: %s", type(exc).__name__)
+
+
+def client_ip(request: Request) -> str:
+    """Chave do rate limit: 1º IP do X-Forwarded-For (proxy do Render) ou o IP da conexão."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    first = forwarded.split(",")[0].strip()
+    return first or get_remote_address(request)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Cria a aplicação; store, provedores e pipeline são montados no lifespan."""
+    limit_config = settings or get_settings()
+    per_hour = limit_config.rate_limit_per_hour
+    # Um Limiter por app (memória do processo): testes e instâncias não compartilham contagem.
+    limiter = Limiter(key_func=client_ip, enabled=per_hour > 0)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -111,14 +143,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.store = store
         app.state.embedder = embedder
         app.state.pipeline = RAGPipeline(store=store, llm=llm, embedder=embedder, config=config)
+        auto_ingest_if_empty(config, store, embedder)
         yield
 
     app = FastAPI(title="RAG Políticas de RH", lifespan=lifespan)
+    app.state.limiter = limiter
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+    @app.exception_handler(RateLimitExceeded)
+    async def rate_limited(_: Request, exc: RateLimitExceeded) -> JSONResponse:
+        detail = f"Limite de {per_hour} perguntas/hora atingido."
+        return JSONResponse(status_code=429, content={"detail": detail})
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -147,17 +186,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def ingest(request: Request) -> IngestResponse:
         """(Re)indexa as políticas de `DATA_DIR/policies` (upsert idempotente)."""
         state = request.app.state
-        config: Settings = state.config
-        chunks = chunk_all(Path(config.data_dir), config.chunk_size, config.chunk_overlap)
-        state.store.index_chunks(chunks, state.embedder)
-        return IngestResponse(chunks=len(chunks))
+        return IngestResponse(chunks=ingest_policies(state.config, state.store, state.embedder))
 
     @app.post("/ask", response_model=AskResponse, response_model_exclude_none=True)
+    @limiter.limit(f"{max(per_hour, 1)}/hour")
     def ask(body: AskRequest, request: Request) -> AskResponse | JSONResponse:
         """Guardrails, resposta com fontes e log.
 
         422: pergunta vazia ou longa. Injection: 200 com refused=True e
         reason="prompt_injection", sem chamar o pipeline. 503: índice vazio.
+        429: passou de RATE_LIMIT_PER_HOUR perguntas na última hora (por IP).
         """
         start = time.perf_counter()
         zero = {"prompt": 0, "completion": 0}
