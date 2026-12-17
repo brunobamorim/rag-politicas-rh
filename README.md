@@ -2,6 +2,8 @@
 
 API de perguntas e respostas sobre políticas de RH usando **RAG (Retrieval-Augmented Generation)**: a resposta cita a política e a seção de onde veio, a pergunta fora do escopo é recusada, os logs não guardam dados pessoais e a qualidade é medida com evals automáticos.
 
+> 🔗 **Demo pública:** https://rag-politicas-rh-demo.onrender.com — primeira resposta pode levar ~1 min (plano free do Render dorme sem uso); limite de 10 perguntas/hora por IP.
+
 > Projeto de portfólio. A empresa "Nortec Serviços S.A." e todas as políticas em `data/policies/` são **fictícias**.
 
 ## O problema
@@ -35,6 +37,8 @@ flowchart LR
 
 ## Stack
 Python 3.12 · FastAPI · Pydantic · Chroma · cliente OpenAI (compatível com Ollama, OpenAI, Azure OpenAI e OpenRouter) · pytest · ruff · Docker
+
+**Deploy:** Render (Docker, plano Free) · OpenRouter — chat `openrouter/free`, embeddings `nvidia/nemotron-3.5-embed-1b:free`
 
 ## Como rodar
 
@@ -157,9 +161,13 @@ O que os números dizem:
 
 ## Capturas de tela
 
-> 📸 **Tela de chat** e **painel de debug** — adicionar prints após validação visual.
->
-> *Sugestão: `GET /` → pergunta "Posso vender minhas férias?" (resposta com fontes) e "Quem ganhou a Copa?" (aviso amarelo de recusa); com checkbox "🔍 Mostrar como cheguei nesta resposta" marcado, o painel deve exibir trechos pass/fail, prompt e tempos.*
+### Resposta com citação e fontes
+![Tela de chat — resposta com citação e fontes](docs/img/demo-resposta.jpg)
+*Pergunta in-scope: o modelo responde citando o arquivo e a seção (`[ferias.md § …]`), lista os trechos usados como fontes e mostra latência e tokens.*
+
+### Painel de debug — trechos, scores e parâmetros
+![Painel de debug — trechos com score, prompt e tempos](docs/img/demo-debug.jpg)
+*Com o checkbox "🔍 Mostrar como cheguei nesta resposta" marcado: scores de cosseno de todos os trechos recuperados (verde = passou o `MIN_SCORE`, vermelho = descartado), prompt enviado ao LLM e tempo de cada etapa (embedding, busca, geração).*
 
 ## Decisões técnicas
 Registradas em [`docs/DECISIONS.md`](docs/DECISIONS.md). As principais:
