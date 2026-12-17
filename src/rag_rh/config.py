@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     # Painel de debug do /ask (desligado: o campo `debug` do body é ignorado)
     debug_enabled: bool = False
 
+    # Indexa as políticas na subida da API se o índice estiver vazio (usado no Docker)
+    auto_ingest: bool = False
+
 
 @lru_cache
 def get_settings() -> Settings:
