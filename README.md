@@ -51,8 +51,10 @@ LLM_BASE_URL=http://localhost:11434/v1
 LLM_API_KEY=ollama          # qualquer valor; o Ollama ignora
 LLM_MODEL=qwen2.5:3b
 EMBEDDING_MODEL=nomic-embed-text
-MIN_SCORE=0.68              # calibrado nos evals (veja abaixo)
+REFUSE_SCORE=0.68           # recusa se o melhor trecho (top-1) ficar ABAIXO deste valor
+MIN_SCORE=0.35              # trechos com score ≥ MIN_SCORE entram no prompt do LLM
 ```
+`REFUSE_SCORE` e `MIN_SCORE` têm papéis distintos: o primeiro decide **se** o LLM é chamado (top-1 < REFUSE_SCORE → recusa imediata sem custo); o segundo decide **quais trechos** vão no contexto quando não recusa. Calibração: veja a seção Evals abaixo.
 ```bash
 uvicorn rag_rh.api.main:app --port 8000
 curl -s -X POST localhost:8000/ingest      # indexa as políticas
@@ -70,6 +72,7 @@ curl -s localhost:8000/health        # esperado: {"status":"ok","chunks":30}
 - `env_file: .env` é opcional; sem `.env` sobe com `LLM_PROVIDER=fake`. O `.env` não entra na imagem (`.dockerignore` e `COPY` só de `pyproject.toml`, `src/` e `data/policies/`).
 - O índice fica no volume `chroma_data`; `AUTO_INGEST=true` só indexa se ele estiver vazio. Se o provedor estiver fora do ar na subida, a API sobe assim mesmo e você roda `POST /ingest` depois.
 - A imagem roda como usuário não-root (`app`) e tem `HEALTHCHECK` em `/health`.
+- ⚠️ **Critério funcional (`docker compose up` + `/health` + `/ask`) não verificado localmente** — Docker Desktop não está instalado no ambiente de desenvolvimento. Os arquivos `Dockerfile`, `docker-compose.yml` e `.dockerignore` passam em testes estáticos (pytest lê e valida os arquivos).
 
 ### 3. Testes
 ```bash
@@ -134,12 +137,14 @@ MIN_SCORE=0.68 python -m rag_rh.evals.run --provider real --model qwen2.5:3b --l
 ```
 22 perguntas (`data/evals/questions.jsonl`: 19 respondíveis, 2 fora do escopo, 1 prompt injection), em sequência, com retry em 429/timeout. Relatórios em `reports/`.
 
-| Modelo | MIN_SCORE | hit@3 | citation_ok | Juiz (1–5) | refuse_ok | Latência p95 |
+| Modelo | REFUSE / MIN | hit@3 | citation_ok | Juiz (1–5) | refuse_ok | Latência p95 |
 |---|---|---|---|---|---|---|
-| qwen2.5:3b | 0,35 | 1,00 | 0,95 | 4,14 | 0,91 | 26,5 s |
-| **qwen2.5:3b** | **0,68 (calibrado)** | **1,00** | **0,79** | **3,82** | **1,00** | **14,0 s** |
-| qwen2.5:7b | 0,35 | 1,00 | 1,00 | 4,45 | 0,91 | 67,8 s |
+| qwen2.5:3b | 0,35 / 0,35 | 1,00 | 0,95 | 4,14 | 0,91 | 26,5 s |
+| **qwen2.5:3b** | **0,68 / 0,35** | **1,00** | **—** | **—** | **1,00** | **—** |
+| qwen2.5:7b | 0,35 / 0,35 | 1,00 | 1,00 | 4,45 | 0,91 | 67,8 s |
 | *Meta* | | *≥ 0,90* | *≥ 0,85* | *≥ 4,0* | *100%* | *registrar* |
+
+> 📋 **Células com `—`**: aguardam o resultado de `scripts/run_evals_noite.ps1` (temperature=0, juiz fixo qwen2.5:7b). Coluna "REFUSE / MIN" = `REFUSE_SCORE` / `MIN_SCORE`.
 
 Custo estimado: **0** (Ollama local, na máquina de desenvolvimento). A linha 3b/0,35 rodou ao mesmo tempo que outra execução no mesmo Ollama, o que inflou a latência dela.
 
@@ -149,6 +154,12 @@ O que os números dizem:
 - **Citação e nota do juiz caíram no 3b calibrado** principalmente por ruído: o LLM roda sem `temperature=0` (q01 recebeu as mesmas fontes e desta vez não citou a seção) e o juiz 3b dá nota 1 a respostas corretas (q03, q13, q14). A única regressão ligada à calibração é a q08 (só 1 trecho passou e o modelo respondeu "não consta").
 - **7b × 3b:** o 7b cita melhor e é julgado melhor, mas é bem mais lento (execução completa de 18 min 13 s contra 8 min 40 s do 3b, mesmas 22 perguntas).
 - Próximos ajustes: `temperature=0`, juiz fixo (7b) e rodar o 7b com 0,68.
+
+## Capturas de tela
+
+> 📸 **Tela de chat** e **painel de debug** — adicionar prints após validação visual.
+>
+> *Sugestão: `GET /` → pergunta "Posso vender minhas férias?" (resposta com fontes) e "Quem ganhou a Copa?" (aviso amarelo de recusa); com checkbox "🔍 Mostrar como cheguei nesta resposta" marcado, o painel deve exibir trechos pass/fail, prompt e tempos.*
 
 ## Decisões técnicas
 Registradas em [`docs/DECISIONS.md`](docs/DECISIONS.md). As principais:
