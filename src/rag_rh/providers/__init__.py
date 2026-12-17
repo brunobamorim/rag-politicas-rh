@@ -8,6 +8,7 @@ from rag_rh.providers.openai_compat import (
     OpenAICompatEmbeddingProvider,
     OpenAICompatLLMProvider,
 )
+from rag_rh.providers.openrouter import OpenRouterEmbeddingProvider, OpenRouterLLMProvider
 
 __all__ = [
     "AzureEmbeddingProvider",
@@ -18,5 +19,7 @@ __all__ = [
     "LLMProvider",
     "OpenAICompatEmbeddingProvider",
     "OpenAICompatLLMProvider",
+    "OpenRouterEmbeddingProvider",
+    "OpenRouterLLMProvider",
     "get_providers",
 ]
