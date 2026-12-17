@@ -17,6 +17,7 @@ SYSTEM_PROMPT = (
 
 
 DEBUG_EXCERPT_CHARS = 200
+GENERATION_TEMPERATURE = 0.0  # respostas reprodutíveis (evals comparáveis entre execuções)
 SCORE_NOTE = "Score = similaridade de cosseno (0–1); não é probabilidade."
 
 
@@ -55,9 +56,7 @@ class RAGPipeline:
         self.embedder = embedder
         self.config = config
 
-    def select(
-        self, all_hits: list[tuple[Chunk, float]]
-    ) -> tuple[list[tuple[Chunk, float]], bool]:
+    def select(self, all_hits: list[tuple[Chunk, float]]) -> tuple[list[tuple[Chunk, float]], bool]:
         """Aplica os dois limiares: (trechos de contexto, recusado).
 
         Recusa se o top-1 ficar abaixo de REFUSE_SCORE (ou se nenhum trecho passar do
@@ -85,7 +84,7 @@ class RAGPipeline:
             "top_k": c.top_k,
             "refuse_score": c.refuse_score,
             "min_score": c.min_score,
-            "temperature": None,
+            "temperature": GENERATION_TEMPERATURE,
         }
 
     def ask(self, question: str, debug: bool = False) -> dict[str, Any]:
@@ -108,7 +107,7 @@ class RAGPipeline:
         if not refused:
             messages = build_messages(question, hits)
             t_gen = time.perf_counter()
-            answer, usage = self.llm.generate(messages)
+            answer, usage = self.llm.generate(messages, temperature=GENERATION_TEMPERATURE)
             generation_ms = _ms(t_gen)
             tokens = {
                 "prompt": int(usage.get("prompt_tokens", 0)),

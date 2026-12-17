@@ -139,3 +139,12 @@ def test_not_refused_uses_all_chunks_above_min_score(store: ChromaStore) -> None
     assert any(s["score"] < top for s in result["sources"])
     prompt = llm.generate.call_args.args[0][1]["content"]
     assert all(s["excerpt"] in prompt for s in result["sources"])
+
+
+def test_generation_uses_temperature_zero(store: ChromaStore) -> None:
+    """O pipeline gera com temperature=0 e o debug mostra o valor."""
+    llm = spy_llm()
+    result = make_pipeline(store, llm, refuse_score=0.0, min_score=0.0).ask(IN_SCOPE, debug=True)
+
+    assert llm.generate.call_args.kwargs == {"temperature": 0.0}
+    assert result["debug"]["params"]["temperature"] == 0.0
