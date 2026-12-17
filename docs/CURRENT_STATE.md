@@ -1,11 +1,11 @@
 # Estado atual
 
-- Branch: issue-12-chat-web (PR aberto, aguardando revisão; trabalho paralelo à issue-8-evals)
-- Último commit na main: docs: D6 atualizada — Ollama local qwen2.5 + nomic-embed-text (ad09785)
-- Issues concluídas: #1 #2 #3 #4 #5 #6 #7
-- Testes: 92 passed (nesta branch; LLM_PROVIDER=fake)
-- Issue atual: #12 (GitHub #21) — Tela de chat web: `GET /` serve `src/rag_rh/api/static/index.html`, `/static` montado; HTML+CSS+JS puro (pergunta, fontes em cards, aviso amarelo de recusa com `reason`, latência/tokens, botão Reindexar)
-- Em paralelo: #8 — Evals na branch `issue-8-evals` (D6 aprovada: Ollama local qwen2.5:3b/7b + nomic-embed-text)
-- Pendente #12: teste funcional (uvicorn + Ollama, perguntas "Posso vender minhas férias?" e "Quem ganhou a Copa?") e screenshot no PR — aguarda término dos evals da #8
-- Pendente técnico: answer="" na recusa diverge do RF4; MIN_SCORE 0.35 baixo para nomic-embed-text (perguntas fora do escopo pontuam ~0.6) — calibrar com os resultados da #8
-- Próxima ação: após os evals, rodar o teste funcional da #12 e anexar screenshot ao PR
+- Branch: issue-9-docker (PR #26 aberto, aguardando merge pelo Hermes)
+- Último commit na main: feat: #13 Painel debug — como cheguei nesta resposta (a7995b3)
+- Issues concluídas (na main): #1 #2 #3 #4 #5 #6 #7 #12 #13
+- PRs abertos: #24 (#8 Evals + MIN_SCORE=0.68), #26 (#9 Docker) — sem conflito entre si
+- Testes: 110 passed nesta branch (LLM_PROVIDER=fake)
+- Issue atual: #9 — Docker: Dockerfile (python:3.12-slim, não-root, HEALTHCHECK), .dockerignore (sem .env), docker-compose.yml (Ollama no host via host.docker.internal, volume chroma_data, env_file .env opcional), AUTO_INGEST na subida se o índice estiver vazio
+- Pendente #9: critérios com Docker (`docker compose up -d`, `/health` com chunks > 0, `/ask`, imagem sem .env) NÃO verificados — Docker não instalado nesta máquina
+- Próxima etapa (modo contínuo): #11 README final
+- Pendente técnico: temperature=0 e juiz fixo nos evals; answer="" na recusa vs RF4; realinhar a main local com a origin/main (pedir autorização)
