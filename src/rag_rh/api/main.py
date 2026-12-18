@@ -27,7 +27,7 @@ from rag_rh.guardrails import (
 )
 from rag_rh.ingest import chunk_all
 from rag_rh.providers import EmbeddingProvider, get_providers
-from rag_rh.rag import RAGPipeline
+from rag_rh.rag import RagGraphV2, RAGPipeline
 from rag_rh.store import ChromaStore
 
 logger = get_api_logger()
@@ -102,6 +102,7 @@ class HealthResponse(BaseModel):
     chunks: int
     ingest_enabled: bool
     debug_enabled: bool
+    rag_mode: str
 
 
 def ingest_policies(config: Settings, store: ChromaStore, embedder: EmbeddingProvider) -> int:
@@ -144,7 +145,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.config = config
         app.state.store = store
         app.state.embedder = embedder
-        app.state.pipeline = RAGPipeline(store=store, llm=llm, embedder=embedder, config=config)
+        if config.rag_mode == "v2":
+            app.state.pipeline = RagGraphV2(
+                store=store, llm=llm, embedder=embedder, config=config
+            )
+        else:
+            app.state.pipeline = RAGPipeline(
+                store=store, llm=llm, embedder=embedder, config=config
+            )
         auto_ingest_if_empty(config, store, embedder)
         yield
 
@@ -188,6 +196,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             chunks=state.store.count(),
             ingest_enabled=state.config.ingest_enabled,
             debug_enabled=state.config.debug_enabled,
+            rag_mode=state.config.rag_mode,
         )
 
     @app.post("/ingest", response_model=IngestResponse)

@@ -1,0 +1,425 @@
+"""Grafo LangGraph para o pipeline RAG v2.
+
+4 nós:
+  roteador    — busca vetorial; recusa sem LLM quando top-1 < REFUSE_SCORE.
+  recuperador — filtra os trechos por MIN_SCORE.
+  redator     — gera a resposta com citação [arquivo § seção].
+  verificador — saída estruturada JSON {supported, unsupported_claims};
+                refaz o redator até 1 vez em caso de falha;
+                recusa com reason="unverifiable" na 2ª falha.
+
+Decisão sobre LLM no roteador
+------------------------------
+O roteador NÃO usa LLM. Justificativa:
+
+1. O score de similaridade vetorial já é uma medida semântica calibrada nos
+   evals (gap de 5,7 % entre max_refuse=0,6435 e min_answer=0,7009). Não há
+   "zona cinzenta" donde um classificador LLM acrescentaria informação que
+   o threshold não captura.
+
+2. Adicionar um LLM no roteador exigiria uma chamada extra para *toda*
+   pergunta — in-scope ou não — aumentando custo e latência sem ganho claro
+   de qualidade.
+
+3. O verificador cobre o caso onde uma pergunta borderline passa pelo
+   roteador e o redator produz resposta sem suporte: a qualidade final é
+   preservada pelo nó downstream.
+
+4. Com openrouter/free, minimizar chamadas LLM reduz o risco de 429 em
+   cascata que forçaria fallback para modelos piores.
+"""
+
+from __future__ import annotations
+
+import json
+import operator
+import re
+import time
+from typing import Annotated, Any, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from rag_rh.config import Settings
+from rag_rh.ingest.chunker import Chunk
+from rag_rh.providers.base import EmbeddingProvider, LLMProvider
+from rag_rh.rag.pipeline import (
+    GENERATION_TEMPERATURE,
+    SCORE_NOTE,
+    build_messages,
+    fix_citation_placeholder,
+)
+from rag_rh.store.base import VectorStore
+
+# ---------------------------------------------------------------------------
+# Estado do grafo
+# ---------------------------------------------------------------------------
+
+DEBUG_EXCERPT_CHARS = 200
+
+
+class GraphState(TypedDict):
+    """Estado completo do grafo — cada nó devolve apenas os campos alterados."""
+
+    # Entrada
+    question: str
+    debug: bool
+
+    # Retrieval
+    all_hits: list  # list[tuple[Chunk, float]] — raw do store
+    hits: list      # list[tuple[Chunk, float]] — filtrados por MIN_SCORE
+
+    # Geração
+    answer: str
+    messages: list  # prompt enviado ao LLM
+    draft_count: int  # nº de vezes que o redator rodou (máx 2)
+
+    # Verificação (resultado do último verificador)
+    verifier_ok: bool
+    verifier_unsupported: list  # list[str] — afirmações sem suporte
+
+    # Saída
+    refused: bool
+    reason: str
+    tokens: dict  # {prompt: int, completion: int}
+
+    # Debug — Annotated com operator.add: cada nó faz append retornando lista de 1 item
+    path: Annotated[list, operator.add]
+
+    # Tempo de início (perf_counter) — para latência total
+    t0: float
+
+
+# ---------------------------------------------------------------------------
+# Utilitários
+# ---------------------------------------------------------------------------
+
+_MS_FACTOR = 1000.0
+
+
+def _ms(since: float) -> int:
+    """Milissegundos desde `since`."""
+    return round((time.perf_counter() - since) * _MS_FACTOR)
+
+
+VERIFIER_SYSTEM_PROMPT = (
+    "Você é um verificador de respostas sobre políticas de RH. "
+    "Dada uma resposta e os trechos originais de onde ela deve ter vindo, "
+    "verifique se cada afirmação factual está apoiada nos trechos. "
+    "Responda SOMENTE com JSON válido, sem texto extra:\n"
+    '{"supported": true, "unsupported_claims": []}\n'
+    "ou\n"
+    '{"supported": false, "unsupported_claims": ["afirmação sem suporte", ...]}'
+)
+
+
+def _parse_verifier_output(text: str) -> dict[str, Any]:
+    """Extrai o JSON do output do verificador.
+
+    Tenta múltiplas estratégias (JSON puro, bloco de código, regex).
+    Retorna {"supported": True} se nenhuma funcionar (falha silenciosa, não
+    bloqueia o pipeline).
+    """
+    text = text.strip()
+    # Estratégia 1: JSON direto
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        pass
+    # Estratégia 2: bloco ```json ... ```
+    m = re.search(r"```json\s*(\{.*?\})\s*```", text, re.DOTALL)
+    if m:
+        try:
+            return json.loads(m.group(1))
+        except (json.JSONDecodeError, ValueError):
+            pass
+    # Estratégia 3: primeiro objeto JSON no texto
+    m = re.search(r'\{[^{}]*"supported"[^{}]*\}', text, re.DOTALL)
+    if m:
+        try:
+            return json.loads(m.group(0))
+        except (json.JSONDecodeError, ValueError):
+            pass
+    return {"supported": True, "unsupported_claims": [], "_parse_error": True}
+
+
+# ---------------------------------------------------------------------------
+# Fábrica do grafo — captura store / llm / embedder / config por closure
+# ---------------------------------------------------------------------------
+
+
+def _make_graph(
+    store: VectorStore,
+    llm: LLMProvider,
+    embedder: EmbeddingProvider,
+    config: Settings,
+) -> Any:  # CompiledGraph
+    """Constrói e compila o grafo com os provedores injetados por closure."""
+
+    # --- Nó 1: roteador ---------------------------------------------------
+
+    def roteador(state: GraphState) -> dict:
+        """Busca vetorial + decisão por threshold (sem LLM)."""
+        t = time.perf_counter()
+        vector = embedder.embed([state["question"]])[0]
+        all_hits: list[tuple[Chunk, float]] = store.query(
+            vector, top_k=config.top_k
+        )
+        top_score = all_hits[0][1] if all_hits else 0.0
+        refused = top_score < config.refuse_score
+        entry = {
+            "node": "roteador",
+            "ms": _ms(t),
+            "result": (
+                f"refused(top={top_score:.3f}<{config.refuse_score})"
+                if refused
+                else f"in_scope(top={top_score:.3f})"
+            ),
+        }
+        return {
+            "all_hits": all_hits,
+            "refused": refused,
+            "reason": "low_score" if refused else "",
+            "path": [entry],
+        }
+
+    # --- Nó 2: recuperador ------------------------------------------------
+
+    def recuperador(state: GraphState) -> dict:
+        """Filtra trechos por MIN_SCORE."""
+        t = time.perf_counter()
+        hits = [
+            (c, s) for c, s in state["all_hits"] if s >= config.min_score
+        ]
+        refused = not hits
+        entry = {
+            "node": "recuperador",
+            "ms": _ms(t),
+            "result": "refused(no_context)" if refused else f"hits={len(hits)}",
+        }
+        return {
+            "hits": hits,
+            "refused": refused,
+            "reason": "no_context" if refused else "",
+            "path": [entry],
+        }
+
+    # --- Nó 3: redator ----------------------------------------------------
+
+    def redator(state: GraphState) -> dict:
+        """Gera a resposta com citação; corrige placeholder genérico."""
+        t = time.perf_counter()
+        messages = build_messages(state["question"], state["hits"])
+        answer, usage = llm.generate(messages, temperature=GENERATION_TEMPERATURE)
+        if state["hits"]:
+            answer = fix_citation_placeholder(answer, state["hits"][0][0].doc)
+        draft = state["draft_count"] + 1
+        new_tokens = {
+            "prompt": state["tokens"]["prompt"] + int(usage.get("prompt_tokens", 0)),
+            "completion": state["tokens"]["completion"]
+            + int(usage.get("completion_tokens", 0)),
+        }
+        entry = {
+            "node": "redator",
+            "ms": _ms(t),
+            "result": f"draft_{draft}",
+        }
+        return {
+            "answer": answer,
+            "messages": messages,
+            "draft_count": draft,
+            "tokens": new_tokens,
+            "path": [entry],
+        }
+
+    # --- Nó 4: verificador ------------------------------------------------
+
+    def verificador(state: GraphState) -> dict:
+        """Verifica afirmações; saída estruturada JSON."""
+        t = time.perf_counter()
+        trechos = "\n\n".join(
+            f"[{c.doc} § {c.section}]\n{c.text}" for c, _ in state["hits"]
+        )
+        verif_messages = [
+            {"role": "system", "content": VERIFIER_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    f"Resposta a verificar:\n{state['answer']}\n\n"
+                    f"Trechos originais:\n{trechos}"
+                ),
+            },
+        ]
+        verif_text, usage = llm.generate(verif_messages, temperature=0.0)
+        parsed = _parse_verifier_output(verif_text)
+        ok = bool(parsed.get("supported", True))
+        unsupported: list[str] = parsed.get("unsupported_claims", [])
+        new_tokens = {
+            "prompt": state["tokens"]["prompt"] + int(usage.get("prompt_tokens", 0)),
+            "completion": state["tokens"]["completion"]
+            + int(usage.get("completion_tokens", 0)),
+        }
+        entry: dict[str, Any] = {
+            "node": "verificador",
+            "ms": _ms(t),
+            "result": "ok" if ok else f"unsupported({len(unsupported)})",
+        }
+        if not ok:
+            entry["unsupported_claims"] = unsupported
+        if parsed.get("_parse_error"):
+            entry["parse_error"] = True
+        return {
+            "verifier_ok": ok,
+            "verifier_unsupported": unsupported,
+            "tokens": new_tokens,
+            "path": [entry],
+        }
+
+    # --- Arestas condicionais ---------------------------------------------
+
+    def _after_roteador(state: GraphState) -> str:
+        return "end" if state["refused"] else "recuperador"
+
+    def _after_recuperador(state: GraphState) -> str:
+        return "end" if state["refused"] else "redator"
+
+    def _after_verificador(state: GraphState) -> str:
+        if state["verifier_ok"]:
+            return "end"
+        if state["draft_count"] < 2:
+            return "redator"  # 1ª falha: tenta novamente
+        return "refuse"       # 2ª falha: recusa definitiva
+
+    # Nó terminal que seta refused=True após 2ª falha do verificador
+    def recusa_final(state: GraphState) -> dict:
+        return {
+            "refused": True,
+            "reason": "unverifiable",
+            "path": [{"node": "recusa_final", "ms": 0, "result": "unverifiable"}],
+        }
+
+    # --- Montagem do grafo ------------------------------------------------
+
+    g = StateGraph(GraphState)
+    g.add_node("roteador", roteador)
+    g.add_node("recuperador", recuperador)
+    g.add_node("redator", redator)
+    g.add_node("verificador", verificador)
+    g.add_node("recusa_final", recusa_final)
+
+    g.add_edge(START, "roteador")
+    g.add_conditional_edges(
+        "roteador",
+        _after_roteador,
+        {"recuperador": "recuperador", "end": END},
+    )
+    g.add_conditional_edges(
+        "recuperador",
+        _after_recuperador,
+        {"redator": "redator", "end": END},
+    )
+    g.add_edge("redator", "verificador")
+    g.add_conditional_edges(
+        "verificador",
+        _after_verificador,
+        {"end": END, "redator": "redator", "refuse": "recusa_final"},
+    )
+    g.add_edge("recusa_final", END)
+
+    return g.compile()
+
+
+# ---------------------------------------------------------------------------
+# Fachada pública
+# ---------------------------------------------------------------------------
+
+
+class RagGraphV2:
+    """Wrapper do grafo compilado com interface compatível com RAGPipeline."""
+
+    def __init__(
+        self,
+        store: VectorStore,
+        llm: LLMProvider,
+        embedder: EmbeddingProvider,
+        config: Settings,
+    ) -> None:
+        self._graph = _make_graph(store, llm, embedder, config)
+        self._config = config
+
+    def ask(self, question: str, debug: bool = False) -> dict[str, Any]:
+        """Executa o grafo e devolve o contrato de `docs/DATA_MODEL.md`."""
+        t0 = time.perf_counter()
+        initial: GraphState = {
+            "question": question,
+            "debug": debug,
+            "all_hits": [],
+            "hits": [],
+            "answer": "",
+            "messages": [],
+            "draft_count": 0,
+            "verifier_ok": True,
+            "verifier_unsupported": [],
+            "refused": False,
+            "reason": "",
+            "tokens": {"prompt": 0, "completion": 0},
+            "path": [],
+            "t0": t0,
+        }
+        final: GraphState = self._graph.invoke(initial)
+
+        result: dict[str, Any] = {
+            "answer": final["answer"],
+            "refused": final["refused"],
+            "sources": [
+                {
+                    "doc": chunk.doc,
+                    "section": chunk.section,
+                    "excerpt": chunk.text,
+                    "score": round(score, 4),
+                }
+                for chunk, score in final["hits"]
+            ],
+            "latency_ms": _ms(t0),
+            "tokens": final["tokens"],
+        }
+        if final["refused"] and final.get("reason"):
+            result["reason"] = final["reason"]
+
+        if debug:
+            cfg = self._config
+            result["debug"] = {
+                "params": {
+                    "model": cfg.llm_model,
+                    "embedding_model": cfg.embedding_model,
+                    "chunk_size": cfg.chunk_size,
+                    "chunk_overlap": cfg.chunk_overlap,
+                    "top_k": cfg.top_k,
+                    "refuse_score": cfg.refuse_score,
+                    "min_score": cfg.min_score,
+                    "temperature": GENERATION_TEMPERATURE,
+                    "rag_mode": "v2",
+                },
+                "all_chunks": [
+                    {
+                        "doc": chunk.doc,
+                        "section": chunk.section,
+                        "excerpt": chunk.text[:DEBUG_EXCERPT_CHARS],
+                        "score": round(score, 4),
+                        "passed": score >= cfg.min_score,
+                        "used_for_refuse_check": i == 0,
+                    }
+                    for i, (chunk, score) in enumerate(final["all_hits"])
+                ],
+                "prompt": (
+                    {
+                        "system": final["messages"][0]["content"],
+                        "user": final["messages"][1]["content"],
+                    }
+                    if final.get("messages")
+                    else {}
+                ),
+                "graph_path": final["path"],
+                "score_note": SCORE_NOTE,
+            }
+
+        return result
