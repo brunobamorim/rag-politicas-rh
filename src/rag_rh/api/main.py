@@ -151,7 +151,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.tracer = tracer
         if config.rag_mode == "v2":
             app.state.pipeline = RagGraphV2(
-                store=store, llm=llm, embedder=embedder, config=config
+                store=store, llm=llm, embedder=embedder, config=config,
+                tracer=tracer,
             )
         else:
             app.state.pipeline = RAGPipeline(
@@ -259,14 +260,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         answer = state.pipeline.ask(body.question, debug=debug or need_internal_debug)
         result = AskResponse.model_validate(answer)
         log_ask(body.question, result.refused, result.latency_ms, result.tokens.model_dump())
-        # Tracing: extrai graph_path do debug interno (v2) ou envia trace simples (v1)
-        graph_path = answer.get("debug", {}).get("graph_path") if answer.get("debug") else None
-        state.tracer.trace_ask(
-            question=mask_pii(body.question),
-            result=answer,
-            graph_path=graph_path,
-            rag_mode=state.config.rag_mode,
-        )
+        # v1 tracing pós-hoc (v2 já traça internamente via graph.py)
+        if state.config.rag_mode == "v1" and state.tracer.active:
+            state.tracer.trace_ask(
+                question=mask_pii(body.question),
+                result=answer,
+                graph_path=None,
+                rag_mode="v1",
+            )
         # Se o debug foi só interno (não pedido pelo cliente), remove do resultado
         if need_internal_debug and not debug:
             answer.pop("debug", None)

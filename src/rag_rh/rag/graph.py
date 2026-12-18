@@ -52,11 +52,13 @@ import json
 import operator
 import re
 import time
-from typing import Annotated, Any, TypedDict
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
 from rag_rh.config import Settings
+from rag_rh.guardrails import mask_pii
 from rag_rh.ingest.chunker import Chunk
 from rag_rh.providers.base import EmbeddingProvider, LLMProvider
 from rag_rh.rag.pipeline import (
@@ -66,6 +68,26 @@ from rag_rh.rag.pipeline import (
     fix_citation_placeholder,
 )
 from rag_rh.store.base import VectorStore
+
+if TYPE_CHECKING:
+    from rag_rh.providers.langfuse_tracer import LangFuseTracer
+
+# ---------------------------------------------------------------------------
+# Noop de tracing (usado quando LangFuseTracer não está configurado)
+# ---------------------------------------------------------------------------
+from contextlib import contextmanager  # noqa: E402
+
+
+class _NoopObs:
+    """Observação noop — suporta a interface de update/score do tracer."""
+
+    def update(self, **_: Any) -> None:
+        pass
+
+
+@contextmanager  # type: ignore[misc]
+def _noop_span() -> Any:  # type: ignore[misc]
+    yield _NoopObs()
 
 # ---------------------------------------------------------------------------
 # Estado do grafo
@@ -204,28 +226,44 @@ def _make_graph(
     llm: LLMProvider,
     embedder: EmbeddingProvider,
     config: Settings,
+    tracer: LangFuseTracer | None = None,
 ) -> Any:  # CompiledGraph
     """Constrói e compila o grafo com os provedores injetados por closure."""
+
+    _tr = tracer  # capturado na closure; None → noop via métodos do tracer
+
+    def _span(name: str, input: dict | None = None) -> Any:  # noqa: A002
+        return _tr.start_span(name, input) if _tr else _noop_span()
+
+    def _gen(name: str, model: str, input: list | None = None) -> Any:  # noqa: A002
+        return _tr.start_generation(name, model, input) if _tr else _noop_span()
 
     # --- Nó 1: roteador ---------------------------------------------------
 
     def roteador(state: GraphState) -> dict:
         """Busca vetorial + decisão por threshold (sem LLM)."""
         t = time.perf_counter()
-        vector = embedder.embed([state["question"]])[0]
-        all_hits: list[tuple[Chunk, float]] = store.query(
-            vector, top_k=config.top_k
-        )
-        top_score = all_hits[0][1] if all_hits else 0.0
-        refused = top_score < config.refuse_score
-        entry = {
-            "node": "roteador",
-            "ms": _ms(t),
-            "result": (
+        t_start = datetime.now(UTC)
+        with _span("roteador", input={"question": mask_pii(state["question"])}) as obs:
+            vector = embedder.embed([state["question"]])[0]
+            all_hits: list[tuple[Chunk, float]] = store.query(
+                vector, top_k=config.top_k
+            )
+            top_score = all_hits[0][1] if all_hits else 0.0
+            refused = top_score < config.refuse_score
+            result_str = (
                 f"refused(top={top_score:.3f}<{config.refuse_score})"
                 if refused
                 else f"in_scope(top={top_score:.3f})"
-            ),
+            )
+            obs.update(output={"result": result_str, "top_score": top_score})
+        t_end = datetime.now(UTC)
+        entry = {
+            "node": "roteador",
+            "ms": _ms(t),
+            "result": result_str,
+            "start_time": t_start.isoformat(),
+            "end_time": t_end.isoformat(),
         }
         return {
             "all_hits": all_hits,
@@ -239,14 +277,21 @@ def _make_graph(
     def recuperador(state: GraphState) -> dict:
         """Filtra trechos por MIN_SCORE."""
         t = time.perf_counter()
-        hits = [
-            (c, s) for c, s in state["all_hits"] if s >= config.min_score
-        ]
-        refused = not hits
+        t_start = datetime.now(UTC)
+        with _span("recuperador") as obs:
+            hits = [
+                (c, s) for c, s in state["all_hits"] if s >= config.min_score
+            ]
+            refused = not hits
+            result_str = "refused(no_context)" if refused else f"hits={len(hits)}"
+            obs.update(output={"result": result_str})
+        t_end = datetime.now(UTC)
         entry = {
             "node": "recuperador",
             "ms": _ms(t),
-            "result": "refused(no_context)" if refused else f"hits={len(hits)}",
+            "result": result_str,
+            "start_time": t_start.isoformat(),
+            "end_time": t_end.isoformat(),
         }
         return {
             "hits": hits,
@@ -262,8 +307,11 @@ def _make_graph(
 
         Na 2ª execução (draft_count >= 1), usa prompt com feedback das
         unsupported_claims do verificador anterior.
+        Envolto em ``generation`` LangFuse para capturar timestamps reais,
+        model, mensagens mascaradas (mask_pii), output e usage.
         """
         t = time.perf_counter()
+        t_start = datetime.now(UTC)
         is_retry = state["draft_count"] >= 1
         if is_retry and state.get("verifier_unsupported"):
             messages = _build_retry_messages(
@@ -271,19 +319,38 @@ def _make_graph(
             )
         else:
             messages = build_messages(state["question"], state["hits"])
-        answer, usage = llm.generate(messages, temperature=GENERATION_TEMPERATURE)
-        if state["hits"]:
-            answer = fix_citation_placeholder(answer, state["hits"][0][0].doc)
+        # Máscaramos PII antes de enviar ao LangFuse
+        masked_input = [
+            {"role": m["role"], "content": mask_pii(str(m.get("content", "")))}
+            for m in messages
+        ]
         draft = state["draft_count"] + 1
+        with _gen("redator", model=config.llm_model or "unknown", input=masked_input) as obs:
+            answer, usage = llm.generate(messages, temperature=GENERATION_TEMPERATURE)
+            if state["hits"]:
+                answer = fix_citation_placeholder(answer, state["hits"][0][0].doc)
+            p_tok = int(usage.get("prompt_tokens", 0))
+            c_tok = int(usage.get("completion_tokens", 0))
+            obs.update(
+                output=mask_pii(answer),
+                usage_details={"input": p_tok, "output": c_tok, "total": p_tok + c_tok},
+                metadata={
+                    "draft": draft,
+                    "retry_feedback": is_retry,
+                    "cost_usd_estimated": 0.0,
+                },
+            )
+        t_end = datetime.now(UTC)
         new_tokens = {
-            "prompt": state["tokens"]["prompt"] + int(usage.get("prompt_tokens", 0)),
-            "completion": state["tokens"]["completion"]
-            + int(usage.get("completion_tokens", 0)),
+            "prompt": state["tokens"]["prompt"] + p_tok,
+            "completion": state["tokens"]["completion"] + c_tok,
         }
         entry = {
             "node": "redator",
             "ms": _ms(t),
             "result": f"draft_{draft}",
+            "start_time": t_start.isoformat(),
+            "end_time": t_end.isoformat(),
             **({"retry_feedback": True} if is_retry else {}),
         }
         return {
@@ -297,8 +364,13 @@ def _make_graph(
     # --- Nó 4: verificador ------------------------------------------------
 
     def verificador(state: GraphState) -> dict:
-        """Verifica afirmações; saída estruturada JSON."""
+        """Verifica afirmações; saída estruturada JSON.
+
+        Envolto em ``generation`` LangFuse para capturar timestamps reais,
+        model, mensagens mascaradas, output e usage.
+        """
         t = time.perf_counter()
+        t_start = datetime.now(UTC)
         trechos = "\n\n".join(
             f"[{c.doc} § {c.section}]\n{c.text}" for c, _ in state["hits"]
         )
@@ -312,19 +384,39 @@ def _make_graph(
                 ),
             },
         ]
-        verif_text, usage = llm.generate(verif_messages, temperature=0.0)
-        parsed = _parse_verifier_output(verif_text)
-        ok = bool(parsed.get("supported", True))
-        unsupported: list[str] = parsed.get("unsupported_claims", [])
+        masked_verif_input = [
+            {"role": m["role"], "content": mask_pii(str(m.get("content", "")))}
+            for m in verif_messages
+        ]
+        with _gen("verificador", model=config.llm_model or "unknown",
+                  input=masked_verif_input) as obs:
+            verif_text, usage = llm.generate(verif_messages, temperature=0.0)
+            parsed = _parse_verifier_output(verif_text)
+            ok = bool(parsed.get("supported", True))
+            unsupported: list[str] = parsed.get("unsupported_claims", [])
+            p_tok = int(usage.get("prompt_tokens", 0))
+            c_tok = int(usage.get("completion_tokens", 0))
+            obs.update(
+                output=mask_pii(verif_text),
+                usage_details={"input": p_tok, "output": c_tok, "total": p_tok + c_tok},
+                metadata={
+                    "supported": ok,
+                    "unsupported_count": len(unsupported),
+                    "parse_error": bool(parsed.get("_parse_error")),
+                    "cost_usd_estimated": 0.0,
+                },
+            )
+        t_end = datetime.now(UTC)
         new_tokens = {
-            "prompt": state["tokens"]["prompt"] + int(usage.get("prompt_tokens", 0)),
-            "completion": state["tokens"]["completion"]
-            + int(usage.get("completion_tokens", 0)),
+            "prompt": state["tokens"]["prompt"] + p_tok,
+            "completion": state["tokens"]["completion"] + c_tok,
         }
         entry: dict[str, Any] = {
             "node": "verificador",
             "ms": _ms(t),
             "result": "ok" if ok else f"unsupported({len(unsupported)})",
+            "start_time": t_start.isoformat(),
+            "end_time": t_end.isoformat(),
         }
         if not ok:
             entry["unsupported_claims"] = unsupported
@@ -355,10 +447,17 @@ def _make_graph(
 
     # Nó terminal que seta refused=True após 2ª falha do verificador
     def recusa_final(state: GraphState) -> dict:
+        t_now = datetime.now(UTC).isoformat()
         return {
             "refused": True,
             "reason": "unverifiable",
-            "path": [{"node": "recusa_final", "ms": 0, "result": "unverifiable"}],
+            "path": [{
+                "node": "recusa_final",
+                "ms": 0,
+                "result": "unverifiable",
+                "start_time": t_now,
+                "end_time": t_now,
+            }],
         }
 
     # --- Montagem do grafo ------------------------------------------------
@@ -406,9 +505,11 @@ class RagGraphV2:
         llm: LLMProvider,
         embedder: EmbeddingProvider,
         config: Settings,
+        tracer: LangFuseTracer | None = None,
     ) -> None:
-        self._graph = _make_graph(store, llm, embedder, config)
+        self._graph = _make_graph(store, llm, embedder, config, tracer)
         self._config = config
+        self._tracer = tracer
 
     def ask(self, question: str, debug: bool = False) -> dict[str, Any]:
         """Executa o grafo e devolve o contrato de `docs/DATA_MODEL.md`."""
@@ -429,7 +530,29 @@ class RagGraphV2:
             "path": [],
             "t0": t0,
         }
-        final: GraphState = self._graph.invoke(initial)
+        # Trace raiz: iniciado ANTES de graph.invoke() para que os spans dos
+        # nós sejam filhos deste trace no contexto OTel do LangFuse.
+        tr = self._tracer
+        trace_ctx = (
+            tr.start_trace("rag-ask", input={"question": mask_pii(question)})
+            if tr
+            else _noop_span()
+        )
+        with trace_ctx:
+            final: GraphState = self._graph.invoke(initial)
+            # Output mascarado no trace raiz
+            if tr and tr.active:
+                tr.update_trace_output({
+                    "answer": mask_pii(final["answer"]) if final.get("answer") else "",
+                    "refused": final["refused"],
+                    "reason": final.get("reason", ""),
+                    "latency_ms": _ms(t0),
+                })
+                # Scores no trace
+                tr.score_trace("refused", 1.0 if final["refused"] else 0.0)
+                tr.score_trace("latency_ms", float(_ms(t0)))
+                tok = final["tokens"]
+                tr.score_trace("tokens_total", float(tok["prompt"] + tok["completion"]))
 
         result: dict[str, Any] = {
             "answer": final["answer"],
