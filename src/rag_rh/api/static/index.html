@@ -137,6 +137,10 @@
       <h3>Tempos</h3>
       <table id="debug-timings"></table>
       <p id="debug-note" class="score-note"></p>
+      <div id="debug-graph-path-section" hidden>
+        <h3>Caminho no grafo (v2)</h3>
+        <ul id="debug-graph-path"></ul>
+      </div>
     </details>
   </section>
 </main>
@@ -294,6 +298,21 @@
       ["embedding", `${t.embedding} ms`], ["busca", `${t.search} ms`], ["geração", `${t.generation} ms`],
     ]));
     $("debug-note").textContent = debug.score_note || "";
+    // Caminho no grafo (v2)
+    const gpSection = $("debug-graph-path-section");
+    const gpList = $("debug-graph-path");
+    const gp = debug.graph_path;
+    if (gp && gp.length) {
+      gpSection.hidden = false;
+      gpList.replaceChildren(...gp.map((e) => {
+        const icon = e.result === "ok" ? "✅" : e.parse_error ? "⚠️" : "🔄";
+        const badge = e.retry_feedback ? " [+feedback]" : "";
+        const claims = e.unsupported_claims ? ` — sem suporte: ${e.unsupported_claims.join("; ")}` : "";
+        return el("li", `${icon} ${e.node} · ${e.ms} ms · ${e.result}${badge}${claims}`);
+      }));
+    } else {
+      gpSection.hidden = true;
+    }
   }
 
   function render(data) {

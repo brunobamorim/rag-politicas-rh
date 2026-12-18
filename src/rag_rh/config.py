@@ -54,6 +54,11 @@ class Settings(BaseSettings):
     # Modo do pipeline RAG: v1 = RAGPipeline clássico (padrão); v2 = grafo LangGraph
     rag_mode: Literal["v1", "v2"] = "v1"
 
+    # LangFuse — observabilidade (opcional; sem chave a API sobe sem tracing)
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
+    langfuse_host: str = "https://cloud.langfuse.com"
+
     # Limite de POST /ask por IP e por hora (demo pública)
     rate_limit_per_hour: int = 10
 
