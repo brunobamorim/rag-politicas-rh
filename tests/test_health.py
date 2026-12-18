@@ -17,7 +17,7 @@ def test_health_returns_ok(tmp_path: Path) -> None:
     assert response.status_code == 200
     assert response.json() == {
         "status": "ok", "chunks": 0, "ingest_enabled": True,
-        "debug_enabled": False, "rag_mode": "v1",
+                "debug_enabled": False, "rag_mode": "v1", "tracing_active": False,
     }
 
 

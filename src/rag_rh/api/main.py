@@ -27,6 +27,7 @@ from rag_rh.guardrails import (
 )
 from rag_rh.ingest import chunk_all
 from rag_rh.providers import EmbeddingProvider, get_providers
+from rag_rh.providers.langfuse_tracer import LangFuseTracer
 from rag_rh.rag import RagGraphV2, RAGPipeline
 from rag_rh.store import ChromaStore
 
@@ -103,6 +104,7 @@ class HealthResponse(BaseModel):
     ingest_enabled: bool
     debug_enabled: bool
     rag_mode: str
+    tracing_active: bool
 
 
 def ingest_policies(config: Settings, store: ChromaStore, embedder: EmbeddingProvider) -> int:
@@ -142,9 +144,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         config = settings or get_settings()
         store = ChromaStore(persist_dir=config.chroma_dir)
         llm, embedder = get_providers(config)
+        tracer = LangFuseTracer(config)
         app.state.config = config
         app.state.store = store
         app.state.embedder = embedder
+        app.state.tracer = tracer
         if config.rag_mode == "v2":
             app.state.pipeline = RagGraphV2(
                 store=store, llm=llm, embedder=embedder, config=config
@@ -155,6 +159,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         auto_ingest_if_empty(config, store, embedder)
         yield
+        tracer.flush()
 
     app = FastAPI(title="RAG Políticas de RH", lifespan=lifespan)
     app.state.limiter = limiter
@@ -197,6 +202,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ingest_enabled=state.config.ingest_enabled,
             debug_enabled=state.config.debug_enabled,
             rag_mode=state.config.rag_mode,
+            tracing_active=state.tracer.active,
         )
 
     @app.post("/ingest", response_model=IngestResponse)
@@ -247,13 +253,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if state.store.count() == 0:
             raise HTTPException(status_code=503, detail="Índice vazio: execute POST /ingest antes.")
         debug = body.debug and state.config.debug_enabled
-        answer = (
-            state.pipeline.ask(body.question, debug=True)
-            if debug
-            else state.pipeline.ask(body.question)
-        )
+        # Para tracing v2, precisamos sempre do graph_path — rodamos com debug interno
+        # quando o tracer está ativo e o modo é v2 (sem expor ao cliente se debug=False)
+        need_internal_debug = state.tracer.active and state.config.rag_mode == "v2"
+        answer = state.pipeline.ask(body.question, debug=debug or need_internal_debug)
         result = AskResponse.model_validate(answer)
         log_ask(body.question, result.refused, result.latency_ms, result.tokens.model_dump())
+        # Tracing: extrai graph_path do debug interno (v2) ou envia trace simples (v1)
+        graph_path = answer.get("debug", {}).get("graph_path") if answer.get("debug") else None
+        state.tracer.trace_ask(
+            question=mask_pii(body.question),
+            result=answer,
+            graph_path=graph_path,
+            rag_mode=state.config.rag_mode,
+        )
+        # Se o debug foi só interno (não pedido pelo cliente), remove do resultado
+        if need_internal_debug and not debug:
+            answer.pop("debug", None)
+            result = AskResponse.model_validate(answer)
         return result
 
     return app
