@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     # Habilita POST /ingest (false em produção para evitar reindexação manual)
     ingest_enabled: bool = True
 
+    # Modo do pipeline RAG: v1 = RAGPipeline clássico (padrão); v2 = grafo LangGraph
+    rag_mode: Literal["v1", "v2"] = "v1"
+
     # Limite de POST /ask por IP e por hora (demo pública)
     rate_limit_per_hour: int = 10
 

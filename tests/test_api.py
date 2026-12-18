@@ -35,7 +35,8 @@ def test_health_has_chunks(client: TestClient) -> None:
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json() == {
-        "status": "ok", "chunks": 0, "ingest_enabled": True, "debug_enabled": False
+        "status": "ok", "chunks": 0, "ingest_enabled": True,
+        "debug_enabled": False, "rag_mode": "v1",
     }
 
 
