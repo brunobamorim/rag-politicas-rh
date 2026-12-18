@@ -307,9 +307,10 @@ def test_parse_verifier_fail() -> None:
 
 
 def test_parse_verifier_fallback_on_bad_json() -> None:
-    """JSON inválido → fallback supported=True (não bloqueia)."""
+    """JSON inválido → fail-closed: supported=False, claims=['saída do verificador inválida']."""
     r = _parse_verifier_output("[fake] Não entendi o formato.")
-    assert r["supported"] is True
+    assert r["supported"] is False
+    assert r["unsupported_claims"] == ["saída do verificador inválida"]
     assert r.get("_parse_error") is True
 
 
@@ -318,3 +319,101 @@ def test_parse_verifier_code_block() -> None:
     text = '```json\n{"supported": false, "unsupported_claims": ["y"]}\n```'
     r = _parse_verifier_output(text)
     assert r["supported"] is False
+
+
+# ---------------------------------------------------------------------------
+# Ajustes pós-revisão do PR #37
+# ---------------------------------------------------------------------------
+
+
+def test_parse_error_triggers_retry(tmp_path: Path) -> None:
+    """Fail-closed: JSON inválido do verificador → retry (1 vez) com a claims padrão."""
+    settings = make_settings(tmp_path)
+    store = build_store(tmp_path, settings)
+    # verificador1: JSON inválido → fail-closed; verificador2: OK
+    llm = SequenceLLMProvider([
+        "Tentativa 1.",
+        "[fake] saída inválida",   # não é JSON → fail-closed
+        "Tentativa 2 correta.",
+        VERIF_OK,
+    ])
+    graph = RagGraphV2(store=store, llm=llm, embedder=FakeEmbeddingProvider(), config=settings)
+
+    result = graph.ask("Qual o prazo de aviso prévio?", debug=True)
+
+    assert result["refused"] is False
+    path = result["debug"]["graph_path"]
+    verif_entries = [e for e in path if e["node"] == "verificador"]
+    assert any(e.get("parse_error") is True for e in verif_entries)
+    assert len([e for e in path if e["node"] == "redator"]) == 2
+
+
+def test_parse_error_triggers_refusal_on_second_fail(tmp_path: Path) -> None:
+    """Fail-closed duas vezes → recusa com reason=unverifiable."""
+    settings = make_settings(tmp_path)
+    store = build_store(tmp_path, settings)
+    llm = SequenceLLMProvider([
+        "T1.", "[fake] inválido 1",
+        "T2.", "[fake] inválido 2",
+    ])
+    graph = RagGraphV2(store=store, llm=llm, embedder=FakeEmbeddingProvider(), config=settings)
+
+    result = graph.ask("Quanto custa o plano de saúde?")
+
+    assert result["refused"] is True
+    assert result.get("reason") == "unverifiable"
+
+
+def test_retry_prompt_contains_unsupported_claims(tmp_path: Path) -> None:
+    """2ª execução do redator inclui as unsupported_claims no prompt enviado ao LLM."""
+    settings = make_settings(tmp_path)
+    store = build_store(tmp_path, settings)
+
+    captured_messages: list[list] = []
+
+    class CapturingLLM(LLMProvider):
+        def generate(
+            self, messages: list[Message], temperature: float | None = None
+        ) -> tuple[str, Usage]:
+            captured_messages.append(messages)
+            if len(captured_messages) == 1:
+                return "Primeira tentativa.", {"prompt_tokens": 1, "completion_tokens": 1}
+            if len(captured_messages) == 2:
+                return VERIF_FAIL, {"prompt_tokens": 1, "completion_tokens": 1}
+            if len(captured_messages) == 3:
+                return "Segunda tentativa.", {"prompt_tokens": 1, "completion_tokens": 1}
+            return VERIF_OK, {"prompt_tokens": 1, "completion_tokens": 1}
+
+    graph = RagGraphV2(
+        store=store, llm=CapturingLLM(), embedder=FakeEmbeddingProvider(), config=settings
+    )
+    graph.ask("Posso vender férias?")
+
+    # 4 chamadas: redator1, verificador1, redator2, verificador2
+    assert len(captured_messages) == 4
+    # O 3º prompt (redator2) deve conter "afirmação inventada" (vinda do VERIF_FAIL)
+    retry_user = captured_messages[2][-1]["content"]
+    assert "afirmação inventada" in retry_user
+    assert "ATENÇÃO" in retry_user
+
+
+def test_build_retry_messages_contains_feedback(tmp_path: Path) -> None:
+    """_build_retry_messages injeta feedback das unsupported_claims na msg do usuário."""
+
+    from rag_rh.ingest import chunk_all
+    from rag_rh.providers.fake import FakeEmbeddingProvider as FakeEmb
+    from rag_rh.rag.graph import _build_retry_messages
+    from rag_rh.store import ChromaStore
+
+    store = ChromaStore(persist_dir=str(tmp_path / "c"))
+    emb = FakeEmb()
+    chunks = chunk_all(Path(DATA_DIR), 800, 100)
+    store.index_chunks(chunks, emb)
+    hits = store.query(emb.embed(["férias"])[0], top_k=2)
+
+    messages = _build_retry_messages("Posso vender férias?", hits, ["afirmação X sem apoio"])
+    user_content = messages[-1]["content"]
+    assert "afirmação X sem apoio" in user_content
+    assert "ATENÇÃO" in user_content
+    # Prompt base continua presente (trechos)
+    assert "Trechos:" in user_content

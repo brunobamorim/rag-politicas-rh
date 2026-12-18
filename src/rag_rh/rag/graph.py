@@ -27,7 +27,24 @@ O roteador NÃO usa LLM. Justificativa:
 
 4. Com openrouter/free, minimizar chamadas LLM reduz o risco de 429 em
    cascata que forçaria fallback para modelos piores.
-"""
+
+ATENÇÃO — calibração por modelo de embedding
+--------------------------------------------
+Os valores (max_refuse=0,6435, min_answer=0,7009) foram medidos com
+**nomic-embed-text** via Ollama local. Com outro modelo de embedding os scores
+mudam de faixa, e REFUSE_SCORE deve ser recalibrado antes de usar RAG_MODE=v2
+em produção.
+
+Exemplo: com **nvidia/nemotron-3.5-embed-1b:free** (OpenRouter/Render) os
+scores ficam em faixa diferente — válidas: 0,47–0,64; fora do escopo: ≤ 0,18;
+REFUSE_SCORE calibrado = 0,32, MIN_SCORE = 0,25 (ver docs/DEPLOY_RENDER.md).
+
+Procedimento de recalibração:
+  1. Rode `python -m rag_rh.evals.run --provider real --model <model>` com
+     REFUSE_SCORE=0.0 (sem recusa por score) para coletar os scores brutos.
+  2. Calcule max_refuse e min_answer a partir das linhas do JSON de resultado.
+  3. Defina REFUSE_SCORE = midpoint do gap; verifique gap > 0,05.
+  4. Rode de novo e confirme refuse_ok=1.0 antes de mergear."""
 
 from __future__ import annotations
 
@@ -101,6 +118,33 @@ def _ms(since: float) -> int:
     return round((time.perf_counter() - since) * _MS_FACTOR)
 
 
+def _build_retry_messages(
+    question: str,
+    hits: list[tuple[Chunk, float]],
+    unsupported_claims: list[str],
+) -> list:
+    """Prompt da 2ª tentativa do redator com feedback do verificador.
+
+    Inclui as afirmações rejeitadas para que o redator evite repeti-las.
+    """
+    from rag_rh.rag.pipeline import build_messages  # import local evita ciclo
+
+    base_messages = build_messages(question, hits)
+    claims_text = "\n".join(f"- {c}" for c in unsupported_claims)
+    feedback = (
+        "\n\n---\n"
+        "ATENÇÃO: a resposta anterior continha afirmações sem suporte nos trechos. "
+        "Remova ou corrija estas afirmações; use APENAS o que está nos trechos acima:\n"
+        f"{claims_text}"
+    )
+    # Anexa o feedback à mensagem do usuário
+    user_msg = base_messages[-1]
+    return [
+        *base_messages[:-1],
+        {**user_msg, "content": user_msg["content"] + feedback},
+    ]
+
+
 VERIFIER_SYSTEM_PROMPT = (
     "Você é um verificador de respostas sobre políticas de RH. "
     "Dada uma resposta e os trechos originais de onde ela deve ter vindo, "
@@ -115,9 +159,12 @@ VERIFIER_SYSTEM_PROMPT = (
 def _parse_verifier_output(text: str) -> dict[str, Any]:
     """Extrai o JSON do output do verificador.
 
-    Tenta múltiplas estratégias (JSON puro, bloco de código, regex).
-    Retorna {"supported": True} se nenhuma funcionar (falha silenciosa, não
-    bloqueia o pipeline).
+    Estratégias em ordem: JSON direto, bloco ```json```, regex no texto.
+
+    **Fail-closed**: se nenhuma estratégia funcionar, retorna
+    ``{"supported": False, "unsupported_claims": ["saída do verificador inválida"],
+    "_parse_error": True}`` — a falha de parse é tratada como afirmação sem suporte,
+    acionando a mesma regra de retry/recusa que uma verificação reprovada.
     """
     text = text.strip()
     # Estratégia 1: JSON direto
@@ -139,7 +186,12 @@ def _parse_verifier_output(text: str) -> dict[str, Any]:
             return json.loads(m.group(0))
         except (json.JSONDecodeError, ValueError):
             pass
-    return {"supported": True, "unsupported_claims": [], "_parse_error": True}
+    # Fail-closed: parse impossível → trata como reprovado (1 retry, depois recusa)
+    return {
+        "supported": False,
+        "unsupported_claims": ["saída do verificador inválida"],
+        "_parse_error": True,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -206,9 +258,19 @@ def _make_graph(
     # --- Nó 3: redator ----------------------------------------------------
 
     def redator(state: GraphState) -> dict:
-        """Gera a resposta com citação; corrige placeholder genérico."""
+        """Gera a resposta com citação; corrige placeholder genérico.
+
+        Na 2ª execução (draft_count >= 1), usa prompt com feedback das
+        unsupported_claims do verificador anterior.
+        """
         t = time.perf_counter()
-        messages = build_messages(state["question"], state["hits"])
+        is_retry = state["draft_count"] >= 1
+        if is_retry and state.get("verifier_unsupported"):
+            messages = _build_retry_messages(
+                state["question"], state["hits"], state["verifier_unsupported"]
+            )
+        else:
+            messages = build_messages(state["question"], state["hits"])
         answer, usage = llm.generate(messages, temperature=GENERATION_TEMPERATURE)
         if state["hits"]:
             answer = fix_citation_placeholder(answer, state["hits"][0][0].doc)
@@ -222,6 +284,7 @@ def _make_graph(
             "node": "redator",
             "ms": _ms(t),
             "result": f"draft_{draft}",
+            **({"retry_feedback": True} if is_retry else {}),
         }
         return {
             "answer": answer,
@@ -267,6 +330,7 @@ def _make_graph(
             entry["unsupported_claims"] = unsupported
         if parsed.get("_parse_error"):
             entry["parse_error"] = True
+            entry["result"] = "parse_error→unsupported"
         return {
             "verifier_ok": ok,
             "verifier_unsupported": unsupported,
