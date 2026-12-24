@@ -62,7 +62,7 @@ class OpenRouterLLMProvider(LLMProvider):
                 )
                 last_error = exc
                 continue
-            self.last_model = model
+            self.last_model = getattr(response, "model", None) or model
             text = response.choices[0].message.content or ""
             return text, _usage_to_dict(response.usage)
         assert last_error is not None
