@@ -8,10 +8,12 @@ Uso: `python -m rag_rh.evals.run [--provider fake|real] [--model MODEL]`
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import math
 import re
+import shutil
 import sys
 import time
 from collections.abc import Callable
@@ -179,6 +181,46 @@ def _data_hash(data_dir: str | Path) -> str:
     return h.hexdigest()[:16]
 
 
+def _checkpoint_key(
+    settings: Settings,
+    questions_path: Path,
+    judge_model: str | None,
+    label: str,
+) -> str:
+    """Chave única para o checkpoint: provider + modelos + hash das perguntas + config.
+
+    Fake e real nunca compartilham o mesmo arquivo: o provider já garante divergência.
+    """
+    h = hashlib.md5()
+    h.update(settings.llm_provider.encode())
+    h.update(settings.llm_chat_models.encode())
+    h.update((judge_model or "").encode())
+    h.update((settings.openrouter_embedding_model or settings.embedding_model or "").encode())
+    if questions_path is not None:
+        h.update(questions_path.read_bytes())      # hash das perguntas
+    cfg = (
+        f"{settings.refuse_score}:{settings.min_score}"
+        f":{settings.top_k}:{settings.chunk_size}:{settings.chunk_overlap}"
+    )
+    h.update(cfg.encode())
+    fingerprint = h.hexdigest()[:12]
+    provider_part = safe_name(settings.llm_provider)
+    chat_part = safe_name(
+        settings.chat_models[0] if settings.chat_models else (settings.llm_model or "model")
+    )
+    judge_part = safe_name(judge_model or chat_part)
+    stem = f"{provider_part}-{chat_part}-j{judge_part}-{fingerprint}"
+    return f"{stem}-{safe_name(label)}" if label else stem
+
+
+def _chroma_key(settings: Settings) -> str:
+    """Chave única para a pasta .eval-chroma-*: embedding model + provider."""
+    embed = safe_name(
+        settings.openrouter_embedding_model or settings.embedding_model or settings.llm_provider
+    )
+    return f"{embed}-{safe_name(settings.llm_provider)}"
+
+
 def _get_or_build_store(
     out_dir: Path,
     settings: Settings,
@@ -189,12 +231,8 @@ def _get_or_build_store(
     O check de ``using_fallback`` é feito DEPOIS do primeiro embed real,
     para capturar quedas do OpenRouter para o fake durante a indexação (item 4).
     """
-    if settings.llm_provider == "fake":
-        # Fake: cria índice temporário em subdir (evita o tempfile externo)
-        chroma_dir = out_dir / ".eval-chroma-fake"
-    else:
-        data_hash = _data_hash(settings.data_dir)
-        chroma_dir = out_dir / f".eval-chroma-{data_hash}"
+    data_hash = _data_hash(settings.data_dir)
+    chroma_dir = out_dir / f".eval-chroma-{_chroma_key(settings)}-{data_hash}"
 
     chroma_dir.mkdir(parents=True, exist_ok=True)
     marker = chroma_dir / ".indexed"
@@ -208,16 +246,22 @@ def _get_or_build_store(
     chunks = chunk_all(Path(settings.data_dir), settings.chunk_size, settings.chunk_overlap)
     with_retry(lambda: store.index_chunks(chunks, embedder))
 
-    # Verificar using_fallback APÓS index_chunks (item 4)
+    # Verificar using_fallback APÓS index_chunks (itens 2+4)
     actual_emb = getattr(embedder, "_inner", embedder)
     if hasattr(actual_emb, "using_fallback") and actual_emb.using_fallback:
         if settings.llm_provider != "fake":
-            # Limpa o índice corrompido para forçar nova tentativa
+            # Apaga TODA a pasta .eval-chroma-* antes de abortar (item 2):
+            # dados corrompidos (mistura fake+real) não devem ser reaproveitados.
+            # Libera o client do ChromaDB antes de tentar apagar (evita lock no Windows).
+            del store
+            gc.collect()
+            shutil.rmtree(chroma_dir, ignore_errors=True)
+            # Se ainda existir (Windows lock), apaga pelo menos o marker.
             if marker.exists():
-                marker.unlink()
+                marker.unlink(missing_ok=True)
             raise SystemExit(
-                "ERRO: OpenRouterEmbeddingProvider caiu para o fake fake durante "
-                "index_chunks (429 ou falha de rede). Verifique OPENROUTER_API_KEY."
+                f"ERRO: embedding caiu para o fake durante index_chunks "
+                f"({chroma_dir.name} apagado). Verifique OPENROUTER_API_KEY."
             )
 
     marker.write_text("ok")
@@ -652,7 +696,7 @@ def run(
         )
 
     # Checkpoint (item 6)
-    ckpt_stem = f".checkpoint-{safe_name(label)}" if label else ".checkpoint"
+    ckpt_stem = f".checkpoint-{_checkpoint_key(settings, questions_path, judge_model, label)}"
     checkpoint = CheckpointManager(out_dir / f"{ckpt_stem}.jsonl")
 
     rows: list[dict[str, Any]] = checkpoint.all_rows(questions)
@@ -680,6 +724,14 @@ def run(
                 }
                 checkpoint.save(dummy)
                 raise DailyLimitReached("Limite da API atingido (429)") from exc
+
+            # Item 3: checar using_fallback após o embedding da pergunta
+            if counting_embedder.using_fallback and settings.llm_provider != "fake":
+                # Não salvar linha inválida (usou embedding fake); parar como limite
+                raise DailyLimitReached(
+                    "Embedding caiu para o fake durante a pergunta "
+                    f"(id={item['id']}). Linha descartada. Verifique OPENROUTER_API_KEY."
+                )
 
             checkpoint.save(row)
             vr = " [verifier_refused]" if row.get("verifier_refused") else ""

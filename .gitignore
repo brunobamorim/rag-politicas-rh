@@ -7,4 +7,9 @@ __pycache__/
 chroma_data/
 reports/*.json
 !reports/.gitkeep
+
+# Checkpoints e índices de eval (dependem do .env — nunca versionar)
+reports/.checkpoint-*
+reports/.eval-chroma-*/
+
 .DS_Store

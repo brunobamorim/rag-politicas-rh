@@ -286,7 +286,7 @@ def test_verifier_refused_only_for_unverifiable(tmp_path: Path) -> None:
 
 def test_checkpoint_saves_per_question(tmp_path: Path) -> None:
     """Cada pergunta é salva no checkpoint imediatamente após conclusão."""
-    ckpt_path = tmp_path / ".checkpoint-test.jsonl"
+    ckpt_path = tmp_path / ".checkpoint-integration-test.jsonl"
     ckpt = CheckpointManager(ckpt_path)
 
     row1 = {"id": "q01", "question": "?", "llm_judge_score": 4, "error": None}
@@ -325,10 +325,16 @@ def test_checkpoint_resume_skips_completed(tmp_path: Path) -> None:
         "verifier_triggered": False, "verifier_saved": False, "verifier_refused": False,
         "sources": [], "answer": "sim",
     }
-    ckpt_path = out_dir / ".checkpoint-resume-test.jsonl"
-    ckpt_path.write_text(json.dumps(pre_row) + "\n", encoding="utf-8")
 
     # Segunda rodada: deve processar só q02
+    # O checkpoint tem o fingerprint no nome — precisamos saber o path exato
+    from rag_rh.evals.run import _checkpoint_key
+    ck = _checkpoint_key(settings, q_path, None, "resume-test")
+    real_ckpt_path = out_dir / f".checkpoint-{ck}.jsonl"
+    # Sobrescrever o checkpoint com a row de q01 já completa
+    real_ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    real_ckpt_path.write_text(json.dumps(pre_row) + "\n", encoding="utf-8")
+
     processed_ids: list[str] = []
     original_evaluate = __import__(
         "rag_rh.evals.run", fromlist=["evaluate_item"]
@@ -351,7 +357,7 @@ def test_checkpoint_resume_skips_completed(tmp_path: Path) -> None:
 
 def test_checkpoint_redoes_errored_questions(tmp_path: Path) -> None:
     """Perguntas com erro no checkpoint são re-tentadas."""
-    ckpt_path = tmp_path / ".checkpoint-test.jsonl"
+    ckpt_path = tmp_path / ".checkpoint-redo-test.jsonl"
     # Checkpoint com uma linha de erro
     err_row = {"id": "q01", "question": "?", "error": "timeout"}
     ckpt_path.write_text(json.dumps(err_row) + "\n", encoding="utf-8")
@@ -364,6 +370,153 @@ def test_checkpoint_redoes_errored_questions(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Teste 7 — --max-requests para na contagem certa
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Novos testes — itens 1 a 3
+# ---------------------------------------------------------------------------
+
+
+def test_checkpoint_key_differs_between_fake_and_real(tmp_path: Path) -> None:
+    """Item 1: fake e real produzem chaves de checkpoint distintas."""
+    from rag_rh.evals.run import _checkpoint_key
+
+    q_path = _one_question_path(tmp_path)
+
+    fake_settings = Settings(
+        _env_file=None, llm_provider="fake", llm_model="fake",
+        chroma_dir=str(tmp_path / "c"), data_dir=str(DATA_DIR),
+    )
+    real_settings = Settings(
+        _env_file=None, llm_provider="openrouter",
+        llm_chat_models="google/gemma-4-26b-a4b-it:free",
+        openrouter_embedding_model="nvidia/nemotron-3.5-embed-1b:free",
+        chroma_dir=str(tmp_path / "c"), data_dir=str(DATA_DIR),
+    )
+
+    key_fake = _checkpoint_key(fake_settings, q_path, None, "v1-orig")
+    key_real = _checkpoint_key(real_settings, None, "nvidia/nemotron-3.5-lightning:free", "v1-orig")
+
+    assert key_fake != key_real, (
+        "Fake e real não devem compartilhar checkpoint: "
+        f"fake={key_fake!r} real={key_real!r}"
+    )
+    # Chave inclui o provider
+    assert "fake" in key_fake
+    assert "openrouter" in key_real
+
+
+def test_checkpoint_key_includes_model_and_judge(tmp_path: Path) -> None:
+    """Item 1: modelos de chat e juiz diferentes geram chaves distintas."""
+    from rag_rh.evals.run import _checkpoint_key
+
+    q_path = _one_question_path(tmp_path)
+    base = Settings(
+        _env_file=None, llm_provider="fake",
+        chroma_dir=str(tmp_path), data_dir=str(DATA_DIR)
+    )
+    key_no_judge = _checkpoint_key(base, q_path, None, "v1")
+    key_with_judge = _checkpoint_key(base, q_path, "other-model", "v1")
+    assert key_no_judge != key_with_judge
+
+
+def test_chroma_dir_deleted_on_embedding_fallback(tmp_path: Path) -> None:
+    """Item 2: pasta .eval-chroma-* é apagada inteira antes de abortar por fallback."""
+    from rag_rh.evals.run import RequestCounter, _CountingEmbedder, _get_or_build_store
+    from rag_rh.providers.openrouter import OpenRouterEmbeddingProvider
+
+    class _InstantFallbackEmbedder(OpenRouterEmbeddingProvider):
+        """Simula embedding que cai para fake imediatamente."""
+        def __init__(self) -> None:
+            self.using_fallback = True
+            self._remote_ok = False
+            self.remote = None
+            self.fallback = FakeEmbeddingProvider()
+
+    settings = Settings(
+        _env_file=None, llm_provider="openrouter",
+        chroma_dir=str(tmp_path / "c"), data_dir=str(DATA_DIR),
+    )
+    counter = RequestCounter(0)
+    counting_emb = _CountingEmbedder(_InstantFallbackEmbedder(), counter)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    with pytest.raises(SystemExit, match="fake"):
+        _get_or_build_store(out_dir, settings, counting_emb)
+
+    # Após o abort, o marker .indexed não deve existir (pasta pode persistir
+    # no Windows por lock do ChromaDB, mas sem o marker será re-indexada).
+    remaining_markers = list(out_dir.glob(".eval-chroma-*/.indexed"))
+    assert not remaining_markers, (
+        f"Marker .indexed ainda existe após abort — pasta será re-usada incorretamente: "
+        f"{remaining_markers}"
+    )
+
+
+def test_per_question_fallback_stops_run_without_saving(tmp_path: Path) -> None:
+    """Item 3: se embedding cai para fake durante uma pergunta, linha não é salva."""
+    q_path = tmp_path / "q.jsonl"
+    questions = [
+        {"id": "q01", "question": "Posso vender férias?",
+         "expected_doc": "ferias.md", "expected_section": "Abono pecuniário",
+         "reference_answer": "Sim.", "should_refuse": False},
+        {"id": "q02", "question": "Quantas partes posso dividir férias?",
+         "expected_doc": "ferias.md", "expected_section": "Fracionamento",
+         "reference_answer": "3.", "should_refuse": False},
+    ]
+    q_path.write_text("\n".join(json.dumps(q) for q in questions), encoding="utf-8")
+
+    settings = Settings(
+        _env_file=None, llm_provider="openrouter",   # <- real, para activar o guard
+        openrouter_api_key="fake-key",
+        chroma_dir=str(tmp_path / "c"), data_dir=str(DATA_DIR),
+    )
+
+    # Patcher: q01 passa, q02 simula fallback mid-run
+    call_count = 0
+
+    def _patched_ask(pipeline, question):
+        nonlocal call_count
+        call_count += 1
+        return {
+            "answer": "resposta", "refused": False, "reason": "",
+            "sources": [], "latency_ms": 10,
+            "tokens": {"prompt": 5, "completion": 3},
+        }
+
+    def _patched_using_fallback(self):
+        # Retorna True a partir da 2ª pergunta
+        return call_count >= 2
+
+    out_dir = tmp_path / "out"
+
+    with (
+        patch("rag_rh.evals.run.ask_like_api", side_effect=_patched_ask),
+        patch(
+            "rag_rh.evals.run._get_or_build_store",
+            return_value=MagicMock(spec=["count"]),
+        ),
+        patch(
+            "rag_rh.evals.run._CountingEmbedder.using_fallback",
+            new_callable=lambda: property(_patched_using_fallback),
+        ),
+    ):
+        with pytest.raises(DailyLimitReached, match="fake"):
+            from rag_rh.evals.run import run as _run
+            _run(settings, q_path, out_dir, label="fallback-test", max_requests=0)
+
+    from rag_rh.evals.run import _checkpoint_key
+    ck = _checkpoint_key(settings, q_path, None, "fallback-test")
+    ckpt = out_dir / f".checkpoint-{ck}.jsonl"
+    if ckpt.exists():
+        raw_lines = ckpt.read_text(encoding="utf-8").splitlines()
+        lines = [json.loads(ln) for ln in raw_lines if ln.strip()]
+        # q02 não deve estar nas linhas completas
+        completed = [r for r in lines if not r.get("error")]
+        assert all(r["id"] != "q02" for r in completed), (
+            "q02 não deveria ter sido salva — usou embedding fake"
+        )
 
 
 def test_max_requests_stops_at_limit(tmp_path: Path) -> None:
@@ -407,7 +560,9 @@ def test_run_max_requests_saves_checkpoint(tmp_path: Path) -> None:
         with pytest.raises(DailyLimitReached):
             run(settings, q_path, out_dir, label="limit-test", max_requests=0)
 
-    ckpt_path = out_dir / ".checkpoint-limit-test.jsonl"
+    from rag_rh.evals.run import _checkpoint_key
+    ck = _checkpoint_key(settings, q_path, None, "limit-test")
+    ckpt_path = out_dir / f".checkpoint-{ck}.jsonl"
     assert ckpt_path.exists(), "Checkpoint deve existir após DailyLimitReached"
     lines = [
         json.loads(ln)
@@ -464,7 +619,9 @@ def test_daily_limit_429_saves_checkpoint(tmp_path: Path) -> None:
         with pytest.raises(DailyLimitReached):
             run(settings, q_path, out_dir, label="limit-429", max_requests=0)
 
-    ckpt_path = out_dir / ".checkpoint-limit-429.jsonl"
+    from rag_rh.evals.run import _checkpoint_key
+    ck = _checkpoint_key(settings, q_path, None, "limit-429")
+    ckpt_path = out_dir / f".checkpoint-{ck}.jsonl"
     assert ckpt_path.exists()
     # q01 concluída antes do 429
     raw = ckpt_path.read_text(encoding="utf-8").splitlines()
@@ -497,7 +654,9 @@ def test_mid_run_interrupt_and_resume_next_day(tmp_path: Path) -> None:
         run(settings, q_path, out_dir, label="multiday", max_requests=3)
 
     # Verifica checkpoint após interrupção
-    ckpt = out_dir / ".checkpoint-multiday.jsonl"
+    from rag_rh.evals.run import _checkpoint_key
+    ck = _checkpoint_key(settings, q_path, None, "multiday")
+    ckpt = out_dir / f".checkpoint-{ck}.jsonl"
     assert ckpt.exists()
     day1_rows = [
         json.loads(line) for line in ckpt.read_text(encoding="utf-8").splitlines() if line.strip()
@@ -507,8 +666,9 @@ def test_mid_run_interrupt_and_resume_next_day(tmp_path: Path) -> None:
 
     # "Dia 2": retomada sem limite — deve completar as restantes
     # Sem levantar DailyLimitReached desta vez (max_requests=0)
-    _md, _json, metrics = run(settings, q_path, out_dir, label="multiday", max_requests=0,
-                               day="2026-12-31")  # dia diferente no nome do arquivo
+    _md, _json, metrics = run(
+        settings, q_path, out_dir, label="multiday", max_requests=0, day="2026-12-31"
+    )  # dia diferente no nome do arquivo; checkpoint é o mesmo (sem data)
 
     # Total de perguntas no resultado = 4 (todas)
     assert metrics["questions"] == 4, (
