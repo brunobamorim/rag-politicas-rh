@@ -23,7 +23,7 @@ from rag_rh.guardrails import INJECTION_MESSAGE, INJECTION_REASON, is_injection
 from rag_rh.ingest import chunk_all
 from rag_rh.providers import get_providers
 from rag_rh.providers.base import LLMProvider
-from rag_rh.rag import RAGPipeline
+from rag_rh.rag import RagGraphV2, RAGPipeline
 from rag_rh.rag.pipeline import GENERATION_TEMPERATURE
 from rag_rh.store import ChromaStore
 
@@ -298,11 +298,13 @@ def run(
     day: str | None = None,
     label: str = "",
     judge_model: str | None = None,
+    pipeline_version: str = "v1",
 ) -> tuple[Path, Path, dict[str, Any]]:
     """Ingere num Chroma temporário, roda as perguntas em sequência e grava os relatórios.
 
     `judge_model` (ex.: qwen2.5:7b) cria um LLM separado para o juiz, com o mesmo
     provedor, base_url e chave; sem ele o juiz é o próprio modelo de resposta.
+    `pipeline_version` seleciona v1 (RAGPipeline) ou v2 (RagGraphV2).
     """
     day = day or date.today().isoformat()
     model = settings.llm_model or settings.llm_provider
@@ -317,7 +319,13 @@ def run(
         store = ChromaStore(persist_dir=tmp)
         chunks = chunk_all(Path(settings.data_dir), settings.chunk_size, settings.chunk_overlap)
         with_retry(lambda: store.index_chunks(chunks, embedder))
-        pipeline = RAGPipeline(store=store, llm=llm, embedder=embedder, config=settings)
+        if pipeline_version == "v2":
+            settings_v2 = settings.model_copy(update={"rag_mode": "v2"})
+            pipeline: RAGPipeline | RagGraphV2 = RagGraphV2(
+                store=store, llm=llm, embedder=embedder, config=settings_v2
+            )
+        else:
+            pipeline = RAGPipeline(store=store, llm=llm, embedder=embedder, config=settings)
 
         rows = []
         for i, item in enumerate(questions):
@@ -358,6 +366,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--judge-model", default=None, help="modelo do juiz (padrão: o mesmo de --model)"
     )
+    parser.add_argument(
+        "--pipeline", choices=["v1", "v2"], default="v1",
+        help="v1=RAGPipeline (padrão), v2=RagGraphV2 com verificador"
+    )
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -372,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
         pause_s=pause,
         label=args.label,
         judge_model=args.judge_model,
+        pipeline_version=args.pipeline,
     )
     print(json.dumps(metrics, ensure_ascii=False))
     print(f"Relatórios: {md_path} e {json_path}")
