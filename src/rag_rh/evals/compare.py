@@ -28,6 +28,7 @@ except ImportError:
 from rag_rh.evals.run import (
     _fmt,
     build_settings,
+    compute_metrics,
     run,
     safe_name,
 )
@@ -56,6 +57,7 @@ def render_compare(
     adv_rows_v1: list[dict[str, Any]],
     adv_rows_v2: list[dict[str, Any]],
     settings: Settings | None = None,
+    judge_name: str | None = None,
 ) -> str:
     """Monta o relatório comparativo em Markdown."""
 
@@ -93,7 +95,7 @@ def render_compare(
         f"# Eval comparativo v1 × v2 — {model} — {day}",
         "",
         "## Configuração",
-        f"- modelo chat: `{chat_model}` | juiz: mesmo modelo",
+        f"- modelo chat: `{chat_model}` | juiz: `{judge_name or chat_model}`",
         f"- embedding: `{embed_model}`",
         f"- refuse_score: `{refuse_score}` | min_score: `{min_score}`",
         f"- response.model real (orig v1): {_real_models(main_rows_v1)}",
@@ -295,25 +297,38 @@ def compare(
     pause_s: float = 0.0,
     day: str | None = None,
     judge_model: str | None = None,
+    max_requests: int = 0,
 ) -> tuple[Path, Path]:
-    """Roda v1 e v2 nas questões originais e adversariais; grava o relatório comparativo."""
+    """Roda v1 e v2 nas questões originais e adversariais; grava o relatório comparativo.
+
+    ``max_requests``: propagado para cada run() (0 = sem limite).
+    """
     day = day or date.today().isoformat()
-    model = settings.llm_model or settings.llm_provider
+    if settings.llm_provider == "fake":
+        model = settings.llm_model or "fake"
+    else:
+        model = (
+            settings.chat_models[0] if settings.chat_models
+            else settings.llm_model or settings.llm_provider
+        )
 
     # Checkpoint: cada run() grava seu próprio JSON — resumo se já existe
     def _run_or_load(
         q_path: Path, label: str, pv: str
     ) -> tuple[Path, Path, dict[str, Any]]:
+        # Checkpoint sem data (estável entre dias — item 6)
+        # checkpoint vive em out_dir/.checkpoint-{label}.jsonl (sem data)
         stem = f"eval-{day}-{safe_name(model)}-{safe_name(label)}"
         json_path = out_dir / f"{stem}.json"
         if json_path.exists():
-            print(f"  ↩ {label}: recarregando checkpoint existente ({json_path.name})")
+            print(f"  ↩ {label}: recarregando resultado ({json_path.name})")
             d = json.loads(json_path.read_text(encoding="utf-8"))
             return out_dir / f"{stem}.md", json_path, d["metrics"]
+        # Pode retomar do checkpoint mesmo sem o JSON final
         return run(
             settings, q_path, out_dir,
             pause_s=pause_s, day=day, label=label, judge_model=judge_model,
-            pipeline_version=pv,
+            pipeline_version=pv, max_requests=max_requests,
         )
 
     print("▶ [1/4] Rodando v1 nas perguntas originais…")
@@ -336,14 +351,39 @@ def compare(
     adv_rows_v1 = _load_rows("v1-adv")
     adv_rows_v2 = _load_rows("v2-adv")
 
+    # Item 3: métricas calculadas APENAS com IDs concluídos nos dois modos
+    main_ok_ids = (
+        {r["id"] for r in main_rows_v1 if not r.get("error")}
+        & {r["id"] for r in main_rows_v2 if not r.get("error")}
+    )
+    adv_ok_ids = (
+        {r["id"] for r in adv_rows_v1 if not r.get("error")}
+        & {r["id"] for r in adv_rows_v2 if not r.get("error")}
+    )
+    main_m_v1_paired = compute_metrics(
+        [r for r in main_rows_v1 if r["id"] in main_ok_ids], "v1"
+    )
+    main_m_v2_paired = compute_metrics(
+        [r for r in main_rows_v2 if r["id"] in main_ok_ids], "v2"
+    )
+    adv_m_v1_paired = compute_metrics(
+        [r for r in adv_rows_v1 if r["id"] in adv_ok_ids], "v1"
+    )
+    adv_m_v2_paired = compute_metrics(
+        [r for r in adv_rows_v2 if r["id"] in adv_ok_ids], "v2"
+    )
+
     # Relatório comparativo
     stem = f"compare-{day}-{safe_name(model)}"
     md_path = out_dir / f"{stem}.md"
     json_path = out_dir / f"{stem}.json"
     report = render_compare(
-        model, day, main_m_v1, main_m_v2, adv_m_v1, adv_m_v2,
+        model, day,
+        main_m_v1_paired, main_m_v2_paired,
+        adv_m_v1_paired, adv_m_v2_paired,
         main_rows_v1, main_rows_v2, adv_rows_v1, adv_rows_v2,
         settings=settings,
+        judge_name=judge_model or model,
     )
     md_path.write_text(report, encoding="utf-8")
     json_path.write_text(
@@ -377,6 +417,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--questions", type=Path, default=None)
     parser.add_argument("--adversarial", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=Path("reports"))
+    parser.add_argument(
+        "--max-requests", type=int, default=0,
+        help="máximo de chamadas à API por run (0=sem limite); propaga para run()"
+    )
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -386,7 +430,8 @@ def main(argv: list[str] | None = None) -> int:
     adversarial = args.adversarial or Path(settings.data_dir) / "evals" / "adversarial.jsonl"
     pause = PAUSE_REAL_S if args.provider == "real" else 0.0
     compare(settings, questions, adversarial, args.out_dir,
-            pause_s=pause, judge_model=args.judge_model)
+            pause_s=pause, judge_model=args.judge_model,
+            max_requests=args.max_requests)
     return 0
 
 
