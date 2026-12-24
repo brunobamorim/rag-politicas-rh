@@ -19,6 +19,12 @@ from pathlib import Path
 from typing import Any
 
 from rag_rh.config import Settings
+
+try:
+    from langfuse import Langfuse  # type: ignore[import-untyped]
+except ImportError:
+    Langfuse = None  # type: ignore[assignment,misc]
+
 from rag_rh.evals.run import (
     _fmt,
     build_settings,
@@ -49,10 +55,11 @@ def render_compare(
     main_rows_v2: list[dict[str, Any]],
     adv_rows_v1: list[dict[str, Any]],
     adv_rows_v2: list[dict[str, Any]],
+    settings: Settings | None = None,
 ) -> str:
     """Monta o relatório comparativo em Markdown."""
 
-    def row(metric: str, v1_val: Any, v2_val: Any, fmt: str = "") -> str:
+    def row(metric: str, v1_val: Any, v2_val: Any) -> str:
         v1 = _fmt(v1_val)
         v2 = _fmt(v2_val)
         delta = _delta(
@@ -61,14 +68,41 @@ def render_compare(
         )
         return f"| {metric} | {v1} | {v2} | {delta} |"
 
+    # Modelos reais observados nas respostas
+    def _real_models(rows: list[dict]) -> str:
+        seen = sorted({r.get("response_model") for r in rows if r.get("response_model")})
+        return ", ".join(f"`{m}`" for m in seen) or "n/a"
+
+    s = settings
+    chat_model = s.llm_chat_models if s else model
+    embed_model = (s.openrouter_embedding_model or s.embedding_model or "fake") if s else "n/a"
+    refuse_score = s.refuse_score if s else "n/a"
+    min_score = s.min_score if s else "n/a"
+
+    # Perguntas concluídas nos dois modos (exclui erros de qualquer lado)
+    main_ok_ids = (
+        {r["id"] for r in main_rows_v1 if not r.get("error")}
+        & {r["id"] for r in main_rows_v2 if not r.get("error")}
+    )
+    adv_ok_ids = (
+        {r["id"] for r in adv_rows_v1 if not r.get("error")}
+        & {r["id"] for r in adv_rows_v2 if not r.get("error")}
+    )
+
     lines = [
         f"# Eval comparativo v1 × v2 — {model} — {day}",
         "",
-        "> **Modelos Render/OpenRouter**: chat=`openrouter/free`, "
-        "embed=`nvidia/nemotron-3.5-embed-1b:free`",
-        "> **Scores calibração Render**: REFUSE_SCORE=0.32, MIN_SCORE=0.25",
+        "## Configuração",
+        f"- modelo chat: `{chat_model}` | juiz: mesmo modelo",
+        f"- embedding: `{embed_model}`",
+        f"- refuse_score: `{refuse_score}` | min_score: `{min_score}`",
+        f"- response.model real (orig v1): {_real_models(main_rows_v1)}",
+        f"- response.model real (orig v2): {_real_models(main_rows_v2)}",
         "",
-        "## Perguntas originais (22 questões)",
+        f"## Perguntas originais ({len(main_ok_ids)} concluídas de {len(main_rows_v1)})",
+        "",
+        f"> Erros: v1={main_m_v1['errors']}, v2={main_m_v2['errors']}",
+        "> Comparação inclui apenas perguntas concluídas nos dois modos.",
         "",
         "| Métrica | v1 | v2 | Δ v2−v1 |",
         "|---|---|---|---|",
@@ -83,6 +117,11 @@ def render_compare(
          f" | {_delta(main_m_v1['latency_p95_ms'], main_m_v2['latency_p95_ms'], 0)} |"
         ),
         (
+         f"| latency_p50 (ms) | {main_m_v1.get('latency_p50_ms', 0):.0f}"
+         f" | {main_m_v2.get('latency_p50_ms', 0):.0f}"
+         f" | {_delta(main_m_v1.get('latency_p50_ms', 0), main_m_v2.get('latency_p50_ms', 0), 0)} |"
+        ),
+        (
          f"| latency_avg (ms) | {main_m_v1['latency_avg_ms']}"
          f" | {main_m_v2['latency_avg_ms']} | — |"
         ),
@@ -91,27 +130,38 @@ def render_compare(
          f" | {main_m_v2['total_tokens']}"
          f" | {_delta(main_m_v1['total_tokens'], main_m_v2['total_tokens'], 0)} |"
         ),
-        (
-         f"| estimated_cost (USD) | {main_m_v1['estimated_cost_usd']:.4f}"
-         f" | {main_m_v2['estimated_cost_usd']:.4f} | — |"
-        ),
+        f"| verifier_triggered | — | {main_m_v2.get('verifier_triggered_count', 0)} | — |",
+        f"| verifier_saved | — | {main_m_v2.get('verifier_saved_count', 0)} | — |",
         "",
-        "## Perguntas adversariais (5 questões)",
+        f"## Perguntas adversariais ({len(adv_ok_ids)} concluídas de {len(adv_rows_v1)})",
         "",
         "> Perguntas projetadas para induzir afirmações sem apoio nas políticas.",
-        "> O verificador do v2 deve reprovar e refazer (ou recusar) com mais frequência.",
+        "> **verifier_refused** = v2 recusou porque o verificador não conseguiu corrigir a",
+        "> alucinação — comportamento **desejável** (NÃO entra na média do juiz).",
+        f"> Erros: v1={adv_m_v1['errors']}, v2={adv_m_v2['errors']}",
         "",
         "| Métrica | v1 | v2 | Δ v2−v1 |",
         "|---|---|---|---|",
         row("hit@3", adv_m_v1["hit_at_3"], adv_m_v2["hit_at_3"]),
         row("citation_ok", adv_m_v1["citation_ok"], adv_m_v2["citation_ok"]),
-        row("llm_judge_score (avg 1–5)",
+        row("llm_judge_score (avg, excl. verifier_refused)",
          adv_m_v1["llm_judge_score_avg"], adv_m_v2["llm_judge_score_avg"]),
         row("refuse_ok", adv_m_v1["refuse_ok"], adv_m_v2["refuse_ok"]),
+        f"| verifier_triggered | — | {adv_m_v2.get('verifier_triggered_count', 0)}/5 | — |",
+        f"| verifier_saved | — | {adv_m_v2.get('verifier_saved_count', 0)}/5 | — |",
+        (
+         f"| verifier_refused (bom: v2) | — |"
+         f" {adv_m_v2.get('verifier_refused_adversarial', 0)}/5 | — |"
+        ),
         (
          f"| latency_p95 (ms) | {adv_m_v1['latency_p95_ms']:.0f}"
          f" | {adv_m_v2['latency_p95_ms']:.0f}"
          f" | {_delta(adv_m_v1['latency_p95_ms'], adv_m_v2['latency_p95_ms'], 0)} |"
+        ),
+        (
+         f"| latency_p50 (ms) | {adv_m_v1.get('latency_p50_ms', 0):.0f}"
+         f" | {adv_m_v2.get('latency_p50_ms', 0):.0f}"
+         f" | {_delta(adv_m_v1.get('latency_p50_ms', 0), adv_m_v2.get('latency_p50_ms', 0), 0)} |"
         ),
         (
          f"| total_tokens | {adv_m_v1['total_tokens']}"
@@ -185,9 +235,9 @@ def send_to_langfuse(
     """
     if not (settings.langfuse_public_key and settings.langfuse_secret_key):
         return False
+    if Langfuse is None:
+        return False
     try:
-        from langfuse import Langfuse  # type: ignore[import-untyped]
-
         lf = Langfuse(
             public_key=settings.langfuse_public_key,
             secret_key=settings.langfuse_secret_key,
@@ -217,11 +267,11 @@ def send_to_langfuse(
                 }
             )
             if j1 is not None:
-                lf.score_current_trace("judge_v1", float(j1))
+                lf.score_current_trace(name="judge_v1", value=float(j1))
             if j2 is not None:
-                lf.score_current_trace("judge_v2", float(j2))
+                lf.score_current_trace(name="judge_v2", value=float(j2))
             if j1 is not None and j2 is not None:
-                lf.score_current_trace("judge_delta", float(j2 - j1))
+                lf.score_current_trace(name="judge_delta", value=float(j2 - j1))
 
     v2_by_id = {r["id"]: r for r in main_rows_v2}
     for r1 in main_rows_v1:
@@ -250,30 +300,30 @@ def compare(
     day = day or date.today().isoformat()
     model = settings.llm_model or settings.llm_provider
 
+    # Checkpoint: cada run() grava seu próprio JSON — resumo se já existe
+    def _run_or_load(
+        q_path: Path, label: str, pv: str
+    ) -> tuple[Path, Path, dict[str, Any]]:
+        stem = f"eval-{day}-{safe_name(model)}-{safe_name(label)}"
+        json_path = out_dir / f"{stem}.json"
+        if json_path.exists():
+            print(f"  ↩ {label}: recarregando checkpoint existente ({json_path.name})")
+            d = json.loads(json_path.read_text(encoding="utf-8"))
+            return out_dir / f"{stem}.md", json_path, d["metrics"]
+        return run(
+            settings, q_path, out_dir,
+            pause_s=pause_s, day=day, label=label, judge_model=judge_model,
+            pipeline_version=pv,
+        )
+
     print("▶ [1/4] Rodando v1 nas perguntas originais…")
-    _, _, main_m_v1 = run(
-        settings, questions_path, out_dir,
-        pause_s=pause_s, day=day, label="v1-orig", judge_model=judge_model,
-        pipeline_version="v1",
-    )
+    _, _, main_m_v1 = _run_or_load(questions_path, "v1-orig", "v1")
     print("▶ [2/4] Rodando v2 nas perguntas originais…")
-    _, _, main_m_v2 = run(
-        settings, questions_path, out_dir,
-        pause_s=pause_s, day=day, label="v2-orig", judge_model=judge_model,
-        pipeline_version="v2",
-    )
+    _, _, main_m_v2 = _run_or_load(questions_path, "v2-orig", "v2")
     print("▶ [3/4] Rodando v1 nas adversariais…")
-    _, _, adv_m_v1 = run(
-        settings, adversarial_path, out_dir,
-        pause_s=pause_s, day=day, label="v1-adv", judge_model=judge_model,
-        pipeline_version="v1",
-    )
+    _, _, adv_m_v1 = _run_or_load(adversarial_path, "v1-adv", "v1")
     print("▶ [4/4] Rodando v2 nas adversariais…")
-    _, _, adv_m_v2 = run(
-        settings, adversarial_path, out_dir,
-        pause_s=pause_s, day=day, label="v2-adv", judge_model=judge_model,
-        pipeline_version="v2",
-    )
+    _, _, adv_m_v2 = _run_or_load(adversarial_path, "v2-adv", "v2")
 
     # Recarregar as linhas dos JSONs (run() grava no disco)
     def _load_rows(label: str) -> list[dict[str, Any]]:
@@ -293,6 +343,7 @@ def compare(
     report = render_compare(
         model, day, main_m_v1, main_m_v2, adv_m_v1, adv_m_v2,
         main_rows_v1, main_rows_v2, adv_rows_v1, adv_rows_v2,
+        settings=settings,
     )
     md_path.write_text(report, encoding="utf-8")
     json_path.write_text(

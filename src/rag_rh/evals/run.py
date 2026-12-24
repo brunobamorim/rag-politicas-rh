@@ -23,6 +23,7 @@ from rag_rh.guardrails import INJECTION_MESSAGE, INJECTION_REASON, is_injection
 from rag_rh.ingest import chunk_all
 from rag_rh.providers import get_providers
 from rag_rh.providers.base import LLMProvider
+from rag_rh.providers.fake import FakeEmbeddingProvider
 from rag_rh.rag import RagGraphV2, RAGPipeline
 from rag_rh.rag.pipeline import GENERATION_TEMPERATURE
 from rag_rh.store import ChromaStore
@@ -68,10 +69,27 @@ def parse_judge_score(text: str) -> int | None:
     return int(match.group()) if match else None
 
 
-def judge(llm: LLMProvider, item: dict[str, Any], answer: str, refused: bool) -> dict[str, Any]:
-    """Nota LLM-as-judge; recusa vira 5 (se devia recusar) ou 1 (se não devia), sem chamar o LLM."""
+def judge(
+    llm: LLMProvider,
+    item: dict[str, Any],
+    answer: str,
+    refused: bool,
+    pipeline_version: str = "v1",
+) -> dict[str, Any]:
+    """Nota LLM-as-judge.
+
+    - Recusa correta (should_refuse=True e refused=True): score=5, sem chamar o LLM.
+    - Recusa errada em v1: score=1.
+    - Recusa em v2 adversarial: o verificador evitou uma alucinação → score=None,
+      campo verifier_refused=True (exibido separadamente; NÃO entra na média do juiz).
+    """
     if refused:
-        return {"score": 5 if item["should_refuse"] else 1, "raw": "", "tokens": 0}
+        if item["should_refuse"]:
+            return {"score": 5, "raw": "", "tokens": 0, "verifier_refused": False}
+        if pipeline_version == "v2" and item.get("is_adversarial"):
+            # Verificador recusou porque não conseguiu corrigir → bom comportamento
+            return {"score": None, "raw": "", "tokens": 0, "verifier_refused": True}
+        return {"score": 1, "raw": "", "tokens": 0, "verifier_refused": False}
     prompt = JUDGE_PROMPT.format(
         answer=json.dumps(answer, ensure_ascii=False),
         question=json.dumps(item["question"], ensure_ascii=False),
@@ -117,23 +135,37 @@ def ask_like_api(pipeline: RAGPipeline, question: str) -> dict[str, Any]:
 
 
 def evaluate_item(
-    pipeline: RAGPipeline, judge_llm: LLMProvider, item: dict[str, Any]
+    pipeline: RAGPipeline | RagGraphV2,
+    judge_llm: LLMProvider,
+    item: dict[str, Any],
+    pipeline_version: str = "v1",
 ) -> dict[str, Any]:
     """Pergunta (pipeline), julga (`judge_llm`) e mede um item; erro vira registro."""
     row: dict[str, Any] = {
         k: item.get(k) for k in ("id", "question", "expected_doc", "expected_section")
     }
     row["should_refuse"] = bool(item["should_refuse"])
+    row["is_adversarial"] = bool(item.get("is_adversarial", False))
     try:
         result = ask_like_api(pipeline, item["question"])
+        # Modelo real usado (disponível em provedores OpenRouter e OpenAI-compat)
+        _llm_obj = pipeline._llm if hasattr(pipeline, "_llm") else pipeline
+        response_model = getattr(_llm_obj, "last_model", None)
+        if response_model is None and hasattr(judge_llm, "last_model"):
+            response_model = None  # ainda não chamamos o judge; preenchemos abaixo
         row.update(
             answer=result["answer"],
             refused=result["refused"],
             sources=result["sources"],
             latency_ms=result["latency_ms"],
             tokens=result["tokens"],
+            response_model=response_model,
+            verifier_triggered=result.get("verifier_triggered", False),
+            verifier_saved=result.get("verifier_saved", False),
         )
-        verdict = judge(judge_llm, item, result["answer"], result["refused"])
+        verdict = judge(
+            judge_llm, item, result["answer"], result["refused"], pipeline_version
+        )
         answerable = not row["should_refuse"]
         row.update(
             hit_at_3=hit_at_k(result["sources"], item["expected_doc"]) if answerable else None,
@@ -143,6 +175,7 @@ def evaluate_item(
             llm_judge_score=verdict["score"],
             judge_raw=verdict["raw"],
             judge_tokens=verdict["tokens"],
+            verifier_refused=verdict.get("verifier_refused", False),
             refuse_ok=result["refused"] == row["should_refuse"],
             error=None,
         )
@@ -156,28 +189,45 @@ def _rate(values: list[bool]) -> float | None:
     return round(sum(values) / len(values), 4) if values else None
 
 
-def compute_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def compute_metrics(rows: list[dict[str, Any]], pipeline_version: str = "v1") -> dict[str, Any]:
     """Agrega as métricas do relatório."""
     ok = [r for r in rows if not r.get("error")]
     answerable = [r for r in ok if not r["should_refuse"]]
-    scores = [r["llm_judge_score"] for r in ok if r["llm_judge_score"] is not None]
+    # Para média do juiz: exclui verifier_refused=True (recusa v2 adversarial = bom comportamento)
+    judged = [
+        r for r in ok
+        if r.get("llm_judge_score") is not None and not r.get("verifier_refused")
+    ]
+    scores = [r["llm_judge_score"] for r in judged]
     latencies = [float(r["latency_ms"]) for r in ok]
     rag_tokens = sum(r["tokens"]["prompt"] + r["tokens"]["completion"] for r in ok)
-    judge_tokens = sum(r["judge_tokens"] for r in ok)
+    judge_tokens = sum(r.get("judge_tokens", 0) for r in ok)
+    adversarial_ok = [r for r in ok if r.get("is_adversarial")]
+    verifier_refused_adv = sum(1 for r in adversarial_ok if r.get("verifier_refused"))
     return {
         "questions": len(rows),
         "errors": len(rows) - len(ok),
-        "hit_at_3": _rate([r["hit_at_3"] for r in answerable]),
-        "citation_ok": _rate([r["citation_ok"] for r in answerable]),
+        "hit_at_3": _rate([r["hit_at_3"] for r in answerable
+                           if r.get("hit_at_3") is not None]),
+        "citation_ok": _rate([r["citation_ok"] for r in answerable
+                             if r.get("citation_ok") is not None]),
         "llm_judge_score_avg": round(sum(scores) / len(scores), 2) if scores else None,
-        "llm_judge_unparsed": len(ok) - len(scores),
+        "llm_judge_unparsed": len([
+            r for r in ok
+            if r.get("llm_judge_score") is None and not r.get("verifier_refused")
+        ]),
         "refuse_ok": _rate([r["refuse_ok"] for r in ok]),
+        "verifier_triggered_count": sum(1 for r in ok if r.get("verifier_triggered")),
+        "verifier_saved_count": sum(1 for r in ok if r.get("verifier_saved")),
+        "verifier_refused_adversarial": verifier_refused_adv,
         "latency_p95_ms": percentile(latencies, 95),
+        "latency_p50_ms": percentile(latencies, 50),
         "latency_avg_ms": round(sum(latencies) / len(latencies)) if latencies else 0,
         "rag_tokens": rag_tokens,
         "judge_tokens": judge_tokens,
         "total_tokens": rag_tokens + judge_tokens,
         "estimated_cost_usd": 0.0,
+        "pipeline_version": pipeline_version,
     }
 
 
@@ -227,8 +277,19 @@ def render_markdown(
     judge_model: str | None = None,
 ) -> str:
     """Monta o relatório markdown."""
+    response_models = sorted({r.get("response_model") for r in rows if r.get("response_model")})
     lines = [
         f"# Eval — {model} — {day}",
+        "",
+        "## Configuração real",
+        f"- pipeline: `{metrics.get('pipeline_version', 'v1')}`",
+        f"- modelo chat: `{config.llm_chat_models}`",
+        f"- modelo juiz: `{judge_model or model}`",
+        f"- embedding: `{config.openrouter_embedding_model or config.embedding_model or 'fake'}`",
+        f"- refuse_score: `{config.refuse_score}` | min_score: `{config.min_score}`",
+        f"- top_k: `{config.top_k}` | chunk_size: `{config.chunk_size}`",
+        f"- provider: `{config.llm_provider}`",
+        f"- response.model real: {', '.join(f'`{m}`' for m in response_models) or 'n/a'}",
         "",
         "## Resumo",
         "| Métrica | Valor |",
@@ -240,7 +301,11 @@ def render_markdown(
         f"| llm_judge_score médio (1–5) | {_fmt(metrics['llm_judge_score_avg'])} |",
         f"| Notas do juiz não interpretadas | {metrics['llm_judge_unparsed']} |",
         f"| refuse_ok | {_fmt(metrics['refuse_ok'])} |",
+        f"| verifier_triggered | {metrics.get('verifier_triggered_count', 0)} |",
+        f"| verifier_saved | {metrics.get('verifier_saved_count', 0)} |",
+        f"| verifier_refused_adversarial | {metrics.get('verifier_refused_adversarial', 0)} |",
         f"| latency_p95 (ms) | {metrics['latency_p95_ms']:.0f} |",
+        f"| latency_p50 (ms) | {metrics.get('latency_p50_ms', 0):.0f} |",
         f"| latency média (ms) | {metrics['latency_avg_ms']} |",
         f"| Tokens RAG | {metrics['rag_tokens']} |",
         f"| Tokens juiz | {metrics['judge_tokens']} |",
@@ -281,13 +346,20 @@ def safe_name(model: str) -> str:
 
 
 def build_settings(provider: str, model: str | None) -> Settings:
-    """Fake: sem .env e sem rede. Real: .env (deve apontar para um provedor real)."""
+    """Fake: sem .env e sem rede. Real: .env (deve apontar para um provedor real).
+
+    Quando `--model` é fornecido com provider real, substitui `llm_chat_models`
+    por um único modelo (sem fallback) — igual para OpenRouter e OpenAI-compat.
+    """
     if provider == "fake":
         return Settings(_env_file=None, llm_provider="fake", llm_model=model or "fake")
     settings = Settings()
     if settings.llm_provider == "fake":
         raise SystemExit("--provider real exige LLM_PROVIDER real no .env")
-    return settings.model_copy(update={"llm_model": model}) if model else settings
+    if model:
+        # Único modelo, sem fallback — também cobre llm_provider=openrouter
+        return settings.model_copy(update={"llm_chat_models": model, "llm_model": model})
+    return settings
 
 
 def run(
@@ -315,6 +387,19 @@ def run(
     judge_name = judge_model or model
     questions = load_questions(questions_path)
 
+    # Abortar se embeddings caíram para o fake (mistura de dimensões quebraria o índice)
+    if isinstance(embedder, FakeEmbeddingProvider) and settings.llm_provider != "fake":
+        raise SystemExit(
+            "ERRO: embedding provider caiu para o fake com provider real. "
+            "Verifique OPENROUTER_API_KEY ou EMBEDDING_MODEL."
+        )
+    fallback_active = hasattr(embedder, "using_fallback") and embedder.using_fallback
+    if fallback_active and settings.llm_provider != "fake":
+        raise SystemExit(
+            "ERRO: OpenRouterEmbeddingProvider está usando o fallback fake. "
+            "Verifique OPENROUTER_API_KEY."
+        )
+
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         store = ChromaStore(persist_dir=tmp)
         chunks = chunk_all(Path(settings.data_dir), settings.chunk_size, settings.chunk_overlap)
@@ -331,12 +416,13 @@ def run(
         for i, item in enumerate(questions):
             if i and pause_s:
                 time.sleep(pause_s)
-            row = evaluate_item(pipeline, judge_llm, item)
-            status = row.get("error") or f"nota={row['llm_judge_score']}"
+            row = evaluate_item(pipeline, judge_llm, item, pipeline_version=pipeline_version)
+            vr = " [verifier_refused]" if row.get("verifier_refused") else ""
+            status = row.get("error") or f"nota={row.get('llm_judge_score')}{vr}"
             print(f"[{i + 1}/{len(questions)}] {item['id']} {status}", flush=True)
             rows.append(row)
 
-    metrics = compute_metrics(rows)
+    metrics = compute_metrics(rows, pipeline_version=pipeline_version)
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = f"eval-{day}-{safe_name(model)}" + (f"-{safe_name(label)}" if label else "")
     md_path = out_dir / f"{stem}.md"

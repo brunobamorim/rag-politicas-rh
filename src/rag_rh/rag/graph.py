@@ -554,6 +554,17 @@ class RagGraphV2:
                 tok = final["tokens"]
                 tr.score_trace("tokens_total", float(tok["prompt"] + tok["completion"]))
 
+        # Verifier stats derivados do graph_path (disponíveis sem debug=True)
+        path = final.get("path", [])
+        _verifier_entries = [e for e in path if e.get("node") == "verificador"]
+        _verifier_rejected = [
+            e for e in _verifier_entries
+            if "unsupported" in e.get("result", "") or e.get("parse_error")
+        ]
+        verifier_triggered = len(_verifier_rejected) > 0
+        # saved = verifier rejeitou o 1º rascunho MAS a resposta final não é recusa
+        verifier_saved = verifier_triggered and not final["refused"]
+
         result: dict[str, Any] = {
             "answer": final["answer"],
             "refused": final["refused"],
@@ -568,6 +579,8 @@ class RagGraphV2:
             ],
             "latency_ms": _ms(t0),
             "tokens": final["tokens"],
+            "verifier_triggered": verifier_triggered,
+            "verifier_saved": verifier_saved,
         }
         if final["refused"] and final.get("reason"):
             result["reason"] = final["reason"]
