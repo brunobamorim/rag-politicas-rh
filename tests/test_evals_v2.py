@@ -147,8 +147,10 @@ def test_render_compare_has_all_sections() -> None:
     """render_compare() inclui todas as seções esperadas."""
     empty_m: dict = {
         "hit_at_3": None, "citation_ok": None, "llm_judge_score_avg": None,
-        "refuse_ok": None, "latency_p95_ms": 0.0, "latency_avg_ms": 0,
-        "total_tokens": 0, "estimated_cost_usd": 0.0,
+        "refuse_ok": None, "latency_p95_ms": 0.0, "latency_p50_ms": 0.0,
+        "latency_avg_ms": 0, "total_tokens": 0, "estimated_cost_usd": 0.0,
+        "errors": 0, "verifier_triggered_count": 0, "verifier_saved_count": 0,
+        "verifier_refused_adversarial": 0,
     }
     report = render_compare(
         "fake", "2026-01-01",
@@ -167,3 +169,39 @@ def test_send_to_langfuse_noop_without_key() -> None:
     settings = Settings(_env_file=None, llm_provider="fake")
     result = send_to_langfuse(settings, [], [], [], [])
     assert result is False
+
+
+def test_send_to_langfuse_uses_keyword_args() -> None:
+    """score_current_trace deve ser chamado com name= e value= (LangFuse v3 API)."""
+    from unittest.mock import MagicMock
+    from unittest.mock import patch as mock_patch
+
+    mock_obs = MagicMock()
+    mock_obs.__enter__ = MagicMock(return_value=mock_obs)
+    mock_obs.__exit__ = MagicMock(return_value=False)
+    mock_lf = MagicMock()
+    mock_lf.start_as_current_observation.return_value = mock_obs
+
+    rows_v1 = [{"id": "q01", "llm_judge_score": 4, "hit_at_3": True,
+                "refused": False, "is_adversarial": False}]
+    rows_v2 = [{"id": "q01", "llm_judge_score": 5, "hit_at_3": True,
+                "refused": False, "is_adversarial": False}]
+
+    settings = Settings(
+        _env_file=None,
+        llm_provider="fake",
+        langfuse_public_key="pk-test",
+        langfuse_secret_key="sk-test",
+    )
+    with mock_patch("rag_rh.evals.compare.Langfuse", return_value=mock_lf, create=True):
+        result = send_to_langfuse(settings, rows_v1, rows_v2, [], [])
+
+    # Verificar que score_current_trace usa keyword arguments name= e value=
+    for call in mock_lf.score_current_trace.call_args_list:
+        assert "name" in call.kwargs, (
+            f"score_current_trace chamado sem kwarg 'name': {call}"
+        )
+        assert "value" in call.kwargs, (
+            f"score_current_trace chamado sem kwarg 'value': {call}"
+        )
+    assert result is True
