@@ -1,65 +1,100 @@
-"""Tracer LangFuse — observabilidade do pipeline RAG.
+"""Tracer LangFuse — observabilidade do pipeline RAG v2.
 
-Comportamento:
-  - Com LANGFUSE_PUBLIC_KEY configurado: envia trace por pergunta com span
-    por nó do grafo (roteador, recuperador, redator, verificador), tokens,
-    custo estimado e latência.
-  - Sem chave: todas as operações são noop — a API sobe e responde normalmente
-    sem nenhuma chamada de rede para o LangFuse.
+Versão do SDK: langfuse>=3,<4 (API v3, OpenTelemetry).
 
-Integração com v1 e v2:
-  - RAG_MODE=v2: trace rico com um span por nó + scores por pergunta.
-  - RAG_MODE=v1: trace simples (sem spans por nó, só latência e tokens totais).
+Por que v3 e não v5?
+--------------------
+O SDK v5 (OTel puro) removeu o suporte a start_time/end_time explícitos no
+nível Python. O LangFuse v3 ainda expõe os context managers
+``start_as_current_observation(as_type="span"|"generation")`` que gravam os
+timestamps automaticamente quando a execução do nó está envolvida no bloco
+``with``. Isso satisfaz o requisito de timeline correta no painel.
 
-Custo estimado:
-  - Calculado a partir de tokens × preço por modelo (tabela COST_PER_1K_TOKENS).
-  - openrouter/free: $0 por definição.
-  - Outros modelos: adicione à tabela conforme necessário.
+Caminho de migração para v5 (future work):
+  1. Substituir ``start_as_current_observation()`` por ``start_as_current_span()``
+     e ``start_as_current_generation()`` do SDK v4+/v5.
+  2. Usar ``update_current_trace()`` em vez de ``root.update_trace()`` (já
+     disponível na v3).
+  3. Remover ``trace_context`` dos nodes (OTel v5 propaga contexto
+     automaticamente via AsyncIO/thread-local).
+
+Arquitetura de tracing
+-----------------------
+O tracer é injetado no grafo via closure. Cada nó envolve sua execução num
+context manager ``with tracer.generation()/span()`` para capturar timestamps
+reais. O trace raiz é criado em ``RagGraphV2.ask()`` antes de ``graph.invoke()``.
+
+LangFuse calcula custo automaticamente quando o model_name bate com o catálogo.
+Para modelos custom (openrouter/free, qwen2.5:3b) o custo aparece como 0 no
+painel — mantemos ``cost_usd_estimated`` como metadata para referência.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
 
 from rag_rh.config import Settings
 
-if TYPE_CHECKING:
-    pass  # evita import circular em type stubs
-
 logger = logging.getLogger(__name__)
 
-# Tabela de custo por 1 000 tokens de prompt (USD).
-# Completion tokens tipicamente custam o dobro; usamos a mesma tabela por simplificação.
+# ---------------------------------------------------------------------------
+# Custo estimado (metadata de apoio)
+# ---------------------------------------------------------------------------
+
 COST_PER_1K_TOKENS: dict[str, float] = {
-    # openrouter/free é gratuito por definição
     "openrouter/free": 0.0,
-    # Adicione outros modelos conforme necessário
 }
-_DEFAULT_COST_PER_1K = 0.0  # desconhecido → assume gratuito
+_DEFAULT_COST_PER_1K = 0.0
 
 
 def _cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
-    """Custo estimado em USD para a chamada."""
+    """Custo estimado em USD (metadata; LangFuse calcula o oficial pela usage)."""
     per_1k = COST_PER_1K_TOKENS.get(model, _DEFAULT_COST_PER_1K)
     return round((prompt_tokens + completion_tokens) / 1000 * per_1k, 8)
 
 
-def _now() -> datetime:
-    return datetime.now(tz=UTC)
+# ---------------------------------------------------------------------------
+# Objetos noop (retornados quando tracer inativo)
+# ---------------------------------------------------------------------------
+
+
+class _NoopObs:
+    """Observação noop — suporta a mesma interface que LangfuseObservationWrapper."""
+
+    def update(self, **_: Any) -> None:
+        pass
+
+    def update_trace(self, **_: Any) -> None:
+        pass
+
+    def score(self, **_: Any) -> None:
+        pass
+
+
+@contextmanager
+def _noop_ctx() -> Iterator[_NoopObs]:
+    yield _NoopObs()
+
+
+# ---------------------------------------------------------------------------
+# Tracer
+# ---------------------------------------------------------------------------
 
 
 class LangFuseTracer:
-    """Envia traces e spans ao LangFuse; noop quando não há chave.
+    """Integração LangFuse para o pipeline RAG.
 
-    Instanciar uma vez por processo (lifespan da API). Thread-safe — o SDK
-    do LangFuse usa uma fila interna com flush automático.
+    Noop quando ``LANGFUSE_PUBLIC_KEY`` não está configurado.
+    Thread-safe — o SDK v3 usa fila interna com flush automático.
     """
 
     def __init__(self, settings: Settings) -> None:
         self._active = bool(settings.langfuse_public_key and settings.langfuse_secret_key)
         self._model = settings.llm_model or "unknown"
+        self._lf: Any = None
         if self._active:
             try:
                 from langfuse import Langfuse  # type: ignore[import-untyped]
@@ -73,15 +108,79 @@ class LangFuseTracer:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("langfuse: falha ao inicializar (%s) — desativado", exc)
                 self._active = False
-                self._lf = None
-        else:
-            self._lf = None
-            logger.debug("langfuse: sem chave — tracing desativado")
 
     @property
     def active(self) -> bool:
         """True se o tracer está conectado ao LangFuse."""
         return self._active
+
+    # --- Context managers para nós ---
+
+    def start_trace(
+        self,
+        name: str,
+        input: dict[str, Any] | None = None,  # noqa: A002
+    ) -> Any:  # _AgnosticContextManager | _NoopCtx
+        """Context manager para o trace raiz (wrapper de ``start_as_current_observation``)."""
+        if not self._active or self._lf is None:
+            return _noop_ctx()
+        return self._lf.start_as_current_observation(
+            as_type="span",
+            name=name,
+            input=input,
+        )
+
+    def start_span(
+        self,
+        name: str,
+        input: dict[str, Any] | None = None,  # noqa: A002
+    ) -> Any:
+        """Context manager para um span genérico (roteador, recuperador)."""
+        if not self._active or self._lf is None:
+            return _noop_ctx()
+        return self._lf.start_as_current_observation(
+            as_type="span",
+            name=name,
+            input=input,
+        )
+
+    def start_generation(
+        self,
+        name: str,
+        model: str,
+        input: list[dict[str, str]] | None = None,  # noqa: A002
+    ) -> Any:
+        """Context manager para uma geração LLM (redator, verificador).
+
+        LangFuse usa ``model`` + ``usage_details`` para calcular o custo
+        automaticamente se o modelo estiver no catálogo interno.
+        """
+        if not self._active or self._lf is None:
+            return _noop_ctx()
+        return self._lf.start_as_current_observation(
+            as_type="generation",
+            name=name,
+            model=model,
+            input=input,
+        )
+
+    def score_trace(self, name: str, value: float) -> None:
+        """Adiciona um score ao trace atual (noop se inativo)."""
+        if not self._active or self._lf is None:
+            return
+        try:
+            self._lf.score_current_trace(name=name, value=value)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("langfuse: score_trace falhou (%s)", exc)
+
+    def update_trace_output(self, output: dict[str, Any]) -> None:
+        """Atualiza o output do trace raiz atual (noop se inativo)."""
+        if not self._active or self._lf is None:
+            return
+        try:
+            self._lf.update_current_trace(output=output)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("langfuse: update_trace_output falhou (%s)", exc)
 
     def trace_ask(
         self,
@@ -90,68 +189,32 @@ class LangFuseTracer:
         graph_path: list[dict[str, Any]] | None,
         rag_mode: str,
     ) -> None:
-        """Envia um trace por pergunta ao LangFuse.
-
-        Args:
-            question: pergunta do usuário (mascarada de PII antes de chamar).
-            result: dict retornado por pipeline.ask() ou RagGraphV2.ask().
-            graph_path: lista de nós percorridos (apenas RAG_MODE=v2; None para v1).
-            rag_mode: "v1" ou "v2".
-        """
+        """Trace pós-hoc para RAG_MODE=v1 (v2 traça inline via graph.py)."""
         if not self._active or self._lf is None:
             return
         try:
-            self._send(question, result, graph_path, rag_mode)
-        except Exception as exc:  # noqa: BLE001 — tracing nunca deve quebrar a API
-            logger.warning("langfuse: erro ao enviar trace (%s)", exc)
-
-    def _send(
-        self,
-        question: str,
-        result: dict[str, Any],
-        graph_path: list[dict[str, Any]] | None,
-        rag_mode: str,
-    ) -> None:
-        tokens = result.get("tokens", {})
-        prompt_tok = int(tokens.get("prompt", 0))
-        completion_tok = int(tokens.get("completion", 0))
-        cost = _cost_usd(self._model, prompt_tok, completion_tok)
-
-        trace = self._lf.trace(
-            name="rag-ask",
-            input={"question": question},
-            metadata={
-                "rag_mode": rag_mode,
-                "refused": result.get("refused", False),
-                "reason": result.get("reason", ""),
-                "latency_ms": result.get("latency_ms", 0),
-                "cost_usd": cost,
-            },
-            tags=[rag_mode, "refused" if result.get("refused") else "answered"],
-        )
-
-        # Spans por nó (somente v2 com graph_path disponível)
-        if graph_path:
-            for entry in graph_path:
-                node = entry.get("node", "unknown")
-                ms = entry.get("ms", 0)
-                # Aproximação: tokens de spans de LLM são anotados no span
-                span_meta: dict[str, Any] = {
-                    k: v for k, v in entry.items() if k not in ("node", "ms")
-                }
-                trace.span(
-                    name=node,
-                    metadata={**span_meta, "latency_ms": ms},
+            with self._lf.start_as_current_observation(
+                as_type="span",
+                name="rag-ask",
+                input={"question": question},
+                metadata={"rag_mode": rag_mode},
+            ):
+                result.get("tokens", {})
+                self._lf.update_current_trace(
+                    output={
+                        "answer": result.get("answer", ""),
+                        "refused": result.get("refused", False),
+                        "latency_ms": result.get("latency_ms", 0),
+                    }
                 )
-
-        # Scores por pergunta
-        trace.score(name="refused", value=1.0 if result.get("refused") else 0.0)
-        trace.score(name="tokens_total", value=float(prompt_tok + completion_tok))
-        trace.score(name="cost_usd", value=cost)
-        trace.score(name="latency_ms", value=float(result.get("latency_ms", 0)))
+                self._lf.score_current_trace(
+                    name="refused", value=1.0 if result.get("refused") else 0.0
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("langfuse: trace_ask (v1) falhou (%s)", exc)
 
     def flush(self) -> None:
-        """Força flush da fila (útil em testes e no shutdown da API)."""
+        """Força flush da fila (útil no shutdown da API)."""
         if self._active and self._lf is not None:
             try:
                 self._lf.flush()
