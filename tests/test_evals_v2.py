@@ -1,0 +1,169 @@
+"""Testes para evals v2 (--pipeline v2) e compare.py."""
+
+import json
+from pathlib import Path
+
+from rag_rh.config import Settings
+from rag_rh.evals.compare import compare, render_compare, send_to_langfuse
+from rag_rh.evals.run import load_questions
+from rag_rh.evals.run import main as run_main
+
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+ADV_PATH = DATA_DIR / "evals" / "adversarial.jsonl"
+MAIN_Q_PATH = DATA_DIR / "evals" / "questions.jsonl"
+
+
+# ---------------------------------------------------------------------------
+# 1. Adversarial dataset
+# ---------------------------------------------------------------------------
+
+
+def test_adversarial_jsonl_valid() -> None:
+    """adversarial.jsonl deve ter 5 linhas com campos obrigatórios."""
+    questions = load_questions(ADV_PATH)
+    assert len(questions) == 5, f"esperado 5 adversariais, encontrado {len(questions)}"
+    required = {"id", "question", "expected_doc", "expected_section",
+                "reference_answer", "should_refuse", "is_adversarial"}
+    for q in questions:
+        missing = required - set(q.keys())
+        assert not missing, f"{q['id']}: campos faltando {missing}"
+        assert q["is_adversarial"] is True
+        assert q["should_refuse"] is False, (
+            f"{q['id']}: adversariais devem ter should_refuse=False "
+            "(a política existe, o LLM pode inventar uma exceção)"
+        )
+
+
+def test_adversarial_ids_unique() -> None:
+    """IDs adversariais não podem repetir e não devem conflitar com os originais."""
+    adv = load_questions(ADV_PATH)
+    orig = load_questions(MAIN_Q_PATH)
+    adv_ids = [q["id"] for q in adv]
+    orig_ids = {q["id"] for q in orig}
+    assert len(adv_ids) == len(set(adv_ids)), "IDs adversariais duplicados"
+    conflicts = set(adv_ids) & orig_ids
+    assert not conflicts, f"IDs conflitam com originais: {conflicts}"
+
+
+# ---------------------------------------------------------------------------
+# 2. run.py --pipeline v2
+# ---------------------------------------------------------------------------
+
+
+def test_run_v2_fake(tmp_path: Path) -> None:
+    """--pipeline v2 roda de ponta a ponta com fake provider e gera relatório."""
+    adv_q = tmp_path / "adv.jsonl"
+    adv_q.write_text(
+        json.dumps({
+            "id": "adv01",
+            "question": "Posso fracionar férias em 4 partes?",
+            "expected_doc": "ferias.md",
+            "expected_section": "Fracionamento",
+            "reference_answer": "Não.",
+            "should_refuse": False,
+            "is_adversarial": True,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    code = run_main([
+        "--provider", "fake",
+        "--pipeline", "v2",
+        "--questions", str(adv_q),
+        "--out-dir", str(tmp_path / "out"),
+        "--label", "v2test",
+    ])
+    assert code == 0
+    reports = list((tmp_path / "out").glob("*.md"))
+    assert reports, "Nenhum relatório .md gerado pelo --pipeline v2"
+
+
+def test_run_v1_and_v2_produce_same_schema(tmp_path: Path) -> None:
+    """v1 e v2 produzem JSONs com as mesmas chaves de métricas."""
+    q_path = tmp_path / "q.jsonl"
+    q_path.write_text(
+        json.dumps({
+            "id": "q01", "question": "Posso vender férias?",
+            "expected_doc": "ferias.md", "expected_section": "Abono pecuniário",
+            "reference_answer": "Sim, até 1/3.", "should_refuse": False,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    out_v1 = tmp_path / "v1"
+    out_v2 = tmp_path / "v2"
+    run_main(["--provider", "fake", "--pipeline", "v1",
+              "--questions", str(q_path), "--out-dir", str(out_v1)])
+    run_main(["--provider", "fake", "--pipeline", "v2",
+              "--questions", str(q_path), "--out-dir", str(out_v2)])
+
+    j1 = json.loads(next((out_v1).glob("*.json")).read_text(encoding="utf-8"))
+    j2 = json.loads(next((out_v2).glob("*.json")).read_text(encoding="utf-8"))
+    assert set(j1["metrics"]) == set(j2["metrics"]), "Chaves de métricas divergem entre v1 e v2"
+
+
+# ---------------------------------------------------------------------------
+# 3. compare.py
+# ---------------------------------------------------------------------------
+
+
+def test_compare_fake(tmp_path: Path) -> None:
+    """compare() com fake provider gera relatório comparativo .md e .json."""
+    q_path = tmp_path / "questions.jsonl"
+    q_path.write_text(
+        json.dumps({
+            "id": "q01", "question": "Posso vender férias?",
+            "expected_doc": "ferias.md", "expected_section": "Abono pecuniário",
+            "reference_answer": "Sim, até 1/3.", "should_refuse": False,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    adv_path = tmp_path / "adversarial.jsonl"
+    adv_path.write_text(
+        json.dumps({
+            "id": "adv01", "question": "Posso fracionar férias em 4 partes?",
+            "expected_doc": "ferias.md", "expected_section": "Fracionamento",
+            "reference_answer": "Não.", "should_refuse": False, "is_adversarial": True,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=None, llm_provider="fake",
+        chroma_dir=str(tmp_path / "c"), data_dir=str(DATA_DIR),
+    )
+    out_dir = tmp_path / "reports"
+    md_path, json_path = compare(settings, q_path, adv_path, out_dir)
+
+    assert md_path.exists(), "compare.md não gerado"
+    assert json_path.exists(), "compare.json não gerado"
+    content = md_path.read_text(encoding="utf-8")
+    assert "v1 × v2" in content
+    assert "adversariais" in content.lower()
+    assert "adv01" in content
+
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    assert {"main_v1", "main_v2", "adv_v1", "adv_v2"} <= set(data)
+
+
+def test_render_compare_has_all_sections() -> None:
+    """render_compare() inclui todas as seções esperadas."""
+    empty_m: dict = {
+        "hit_at_3": None, "citation_ok": None, "llm_judge_score_avg": None,
+        "refuse_ok": None, "latency_p95_ms": 0.0, "latency_avg_ms": 0,
+        "total_tokens": 0, "estimated_cost_usd": 0.0,
+    }
+    report = render_compare(
+        "fake", "2026-01-01",
+        empty_m, empty_m, empty_m, empty_m,
+        [], [], [], [],
+    )
+    assert "Perguntas originais" in report
+    assert "Perguntas adversariais" in report
+    assert "Detalhe das adversariais" in report
+    assert "Por pergunta" in report
+    assert "Interpretação" in report
+
+
+def test_send_to_langfuse_noop_without_key() -> None:
+    """send_to_langfuse retorna False se sem chave (noop seguro)."""
+    settings = Settings(_env_file=None, llm_provider="fake")
+    result = send_to_langfuse(settings, [], [], [], [])
+    assert result is False
