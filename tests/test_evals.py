@@ -33,22 +33,26 @@ def _rate_limit() -> RateLimitError:
 
 
 def test_with_retry_recovers_after_429() -> None:
-    """429 → espera 5s e tenta de novo."""
+    """429 → espera RETRY_WAIT_S e tenta de novo."""
+    from rag_rh.evals.run import MAX_ATTEMPTS, RETRY_WAIT_S
+
     calls: list[int] = []
     waits: list[float] = []
 
     def flaky() -> str:
         calls.append(1)
-        if len(calls) < 3:
+        if len(calls) < MAX_ATTEMPTS:
             raise _rate_limit()
         return "ok"
 
     assert with_retry(flaky, sleep=waits.append) == "ok"
-    assert len(calls) == 3 and waits == [5.0, 5.0]
+    assert len(calls) == MAX_ATTEMPTS and waits == [RETRY_WAIT_S] * (MAX_ATTEMPTS - 1)
 
 
 def test_with_retry_gives_up_after_3_attempts() -> None:
-    """Na 3ª falha propaga o erro."""
+    """Na MAX_ATTEMPTS-ésima falha propaga o erro."""
+    from rag_rh.evals.run import MAX_ATTEMPTS
+
     calls: list[int] = []
 
     def always_429() -> str:
@@ -57,7 +61,7 @@ def test_with_retry_gives_up_after_3_attempts() -> None:
 
     with pytest.raises(RateLimitError):
         with_retry(always_429, sleep=lambda _: None)
-    assert len(calls) == 3
+    assert len(calls) == MAX_ATTEMPTS
 
 
 def test_with_retry_does_not_retry_other_errors() -> None:

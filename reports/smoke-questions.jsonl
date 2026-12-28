@@ -1,0 +1,2 @@
+{"id": "smoke01", "question": "Em quantas partes posso dividir minhas ferias?", "expected_doc": "ferias.md", "expected_section": "Fracionamento", "reference_answer": "Em ate 3 periodos.", "should_refuse": false}
+{"id": "smoke02", "question": "Qual o limite diario de alimentacao em viagem?", "expected_doc": "reembolso-despesas.md", "expected_section": "Alimentacao em viagem", "reference_answer": "R$ 120,00 por dia.", "should_refuse": false}
