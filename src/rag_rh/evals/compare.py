@@ -425,13 +425,20 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
+    from rag_rh.evals.run import DailyLimitReached
+
     settings = build_settings(args.provider, args.model)
     questions = args.questions or Path(settings.data_dir) / "evals" / "questions.jsonl"
     adversarial = args.adversarial or Path(settings.data_dir) / "evals" / "adversarial.jsonl"
     pause = PAUSE_REAL_S if args.provider == "real" else 0.0
-    compare(settings, questions, adversarial, args.out_dir,
-            pause_s=pause, judge_model=args.judge_model,
-            max_requests=args.max_requests)
+    try:
+        compare(settings, questions, adversarial, args.out_dir,
+                pause_s=pause, judge_model=args.judge_model,
+                max_requests=args.max_requests)
+    except DailyLimitReached as exc:
+        print("\n⚠ Limite atingido. Checkpoint salvo — retome com o mesmo comando.")
+        print(exc)
+        return 2
     return 0
 
 
