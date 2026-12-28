@@ -237,7 +237,10 @@ def test_factory_openrouter_key_fallback_and_models() -> None:
     assert llm.models == ["a/x:free", "b/y:free"]
     assert llm.client.api_key == "chave-de-teste"
     assert str(llm.client.base_url).startswith("https://openrouter.ai/api/v1")
-    assert isinstance(embedder, OpenRouterEmbeddingProvider)
+    # O modelo de embedding padrão é Nemotron, então é envolto em NemotronPrefixedEmbedding;
+    # verificamos o provedor interno (OpenRouterEmbeddingProvider) e que não usa fallback.
+    inner_emb = getattr(embedder, "_inner", embedder)
+    assert isinstance(inner_emb, OpenRouterEmbeddingProvider)
     assert embedder.using_fallback is False
 
 

@@ -7,6 +7,7 @@
 """
 
 import logging
+import re
 
 from openai import APIStatusError, OpenAI
 
@@ -19,6 +20,9 @@ logger = logging.getLogger(__name__)
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_EMBEDDING_MODEL = "nvidia/nemotron-3.5-embed-1b:free"
 RETRY_STATUS = frozenset({404, 429, 503})
+
+# Padrão para modelos Nemotron Embed (requerem prefixos query:/passage:)
+_NEMOTRON_EMBED_RE = re.compile(r"nvidia/nemotron.*embed", re.IGNORECASE)
 
 
 def make_openrouter_client(api_key: str, base_url: str = OPENROUTER_BASE_URL) -> OpenAI:
@@ -93,12 +97,20 @@ class OpenRouterEmbeddingProvider(EmbeddingProvider):
         model: str = DEFAULT_EMBEDDING_MODEL,
         base_url: str = OPENROUTER_BASE_URL,
     ) -> "OpenRouterEmbeddingProvider":
-        """Sem chave, já começa no fake."""
+        """Sem chave, já começa no fake.
+
+        Para modelos Nemotron Embed, devolve a instância embrulhada em
+        ``NemotronPrefixedEmbedding`` para aplicar os prefixos query:/passage:.
+        """
         if not api_key:
             logger.warning("openrouter: sem OPENROUTER_API_KEY, embeddings usam o fake")
             return cls(None)
         client = make_openrouter_client(api_key, base_url)
-        return cls(OpenAICompatEmbeddingProvider(client, model or DEFAULT_EMBEDDING_MODEL))
+        provider = cls(OpenAICompatEmbeddingProvider(client, model or DEFAULT_EMBEDDING_MODEL))
+        if _NEMOTRON_EMBED_RE.search(model or ""):
+            logger.info("openrouter: Nemotron Embed detectado — aplicando prefixos query:/passage:")
+            return NemotronPrefixedEmbedding(provider)  # type: ignore[return-value]
+        return provider
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         """Vetores do modelo remoto; se ele falhar antes de qualquer sucesso, passa ao fake."""
@@ -115,3 +127,36 @@ class OpenRouterEmbeddingProvider(EmbeddingProvider):
             return self.fallback.embed(texts)
         self._remote_ok = True
         return vectors
+
+
+class NemotronPrefixedEmbedding(EmbeddingProvider):
+    """Envolve um ``OpenRouterEmbeddingProvider`` para Nemotron Embed.
+
+    Aplica os prefixos que o modelo requer para maximizar a qualidade de retrieval:
+    - ``query: ``   → perguntas (modo busca, chamado por embed())
+    - ``passage: `` → trechos de documentos (modo indexação, chamado por embed_passages())
+
+    Referência: https://huggingface.co/nvidia/Nemotron-3-Embed-1B-BF16
+
+    ``using_fallback`` é delegado ao provedor interno para que o guard de abort
+    no eval runner funcione corretamente.
+    """
+
+    QUERY_PREFIX = "query: "
+    PASSAGE_PREFIX = "passage: "
+
+    def __init__(self, inner: OpenRouterEmbeddingProvider) -> None:
+        self._inner = inner
+
+    @property
+    def using_fallback(self) -> bool:
+        """Delega ao provedor interno (usado pelo abort guard no eval runner)."""
+        return self._inner.using_fallback
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        """Modo query — adiciona prefixo ``query: `` a cada texto."""
+        return self._inner.embed([f"{self.QUERY_PREFIX}{t}" for t in texts])
+
+    def embed_passages(self, texts: list[str]) -> list[list[float]]:
+        """Modo passage — adiciona prefixo ``passage: `` a cada texto."""
+        return self._inner.embed([f"{self.PASSAGE_PREFIX}{t}" for t in texts])
