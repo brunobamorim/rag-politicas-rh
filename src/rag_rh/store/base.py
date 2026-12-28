@@ -11,12 +11,16 @@ EMBED_BATCH_SIZE = 100
 def embed_in_batches(
     embedder: EmbeddingProvider, texts: list[str], batch_size: int = EMBED_BATCH_SIZE
 ) -> list[list[float]]:
-    """Chama `embedder.embed()` em lotes de até `batch_size` textos, mantendo a ordem."""
+    """Chama `embedder.embed_passages()` em lotes de até `batch_size` textos.
+
+    Usa `embed_passages()` em vez de `embed()` para que modelos com prefixos
+    diferentes por modo (ex.: Nemotron Embed) indexem com o prefixo correto.
+    """
     if batch_size <= 0:
         raise ValueError("batch_size deve ser positivo")
     vectors: list[list[float]] = []
     for start in range(0, len(texts), batch_size):
-        vectors.extend(embedder.embed(texts[start : start + batch_size]))
+        vectors.extend(embedder.embed_passages(texts[start : start + batch_size]))
     return vectors
 
 

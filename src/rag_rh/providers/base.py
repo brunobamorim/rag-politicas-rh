@@ -25,4 +25,13 @@ class EmbeddingProvider(ABC):
 
     @abstractmethod
     def embed(self, texts: list[str]) -> list[list[float]]:
-        """Devolve um vetor por texto, na mesma ordem."""
+        """Devolve um vetor por texto, na mesma ordem (modo query por padrão)."""
+
+    def embed_passages(self, texts: list[str]) -> list[list[float]]:
+        """Devolve vetores para textos em modo passage (indexação).
+
+        Implementação padrão: idêntica a `embed()`.
+        Modelos que requerem prefixos diferentes por modo (ex.: Nemotron Embed)
+        devem sobrescrever este método.
+        """
+        return self.embed(texts)
