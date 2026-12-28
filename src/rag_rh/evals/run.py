@@ -38,9 +38,9 @@ from rag_rh.store import ChromaStore
 # ---------------------------------------------------------------------------
 
 HIT_K = 3
-MAX_ATTEMPTS = 3
-RETRY_WAIT_S = 5.0
-PAUSE_REAL_S = 1.0
+MAX_ATTEMPTS = 5
+RETRY_WAIT_S = 30.0  # pool compartilhado OpenRouter: 5s não é suficiente; 30s permite recuperar
+PAUSE_REAL_S = 15.0  # pausa entre perguntas com provider real
 JUDGE_TEMPERATURE = 0.0
 RETRYABLE_ERRORS = (RateLimitError, APITimeoutError, APIConnectionError)
 JUDGE_PROMPT = (
