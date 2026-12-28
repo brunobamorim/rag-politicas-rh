@@ -257,13 +257,12 @@ def test_factory_openrouter_without_key_uses_fake_embeddings() -> None:
 
 
 def test_index_has_demo_banners(tmp_path: Path) -> None:
-    """Os dois avisos amarelos da demo aparecem no topo da tela."""
+    """Aviso de demo aparece antes de <main> com a classe e o texto corretos."""
     with TestClient(create_app(make_settings(tmp_path, auto_ingest=False))) as client:
         html = client.get("/").text
-    assert "#fff9c4" in html
     assert "Demo com dados fictícios da Nortec S.A." in html
-    assert "Primeira resposta pode levar ~1 min (serviço em modo sleep)." in html
-    assert html.index("demo-banners") < html.index("<main>")
+    assert "demo-note" in html
+    assert html.index("demo-note") < html.index("<main>")
 
 
 # --- Ajustes pós-deploy (#14) ---------------------------------------------------
