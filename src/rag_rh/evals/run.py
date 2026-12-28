@@ -107,7 +107,7 @@ class _CountingLLM(LLMProvider):
 
 
 class _CountingEmbedder(EmbeddingProvider):
-    """Proxy que conta chamadas embed() e delega using_fallback."""
+    """Proxy que conta chamadas embed()/embed_passages() e delega using_fallback."""
 
     def __init__(self, inner: EmbeddingProvider, counter: RequestCounter) -> None:
         self._inner = inner
@@ -118,8 +118,18 @@ class _CountingEmbedder(EmbeddingProvider):
         return getattr(self._inner, "using_fallback", False)
 
     def embed(self, texts: list[str]) -> list[list[float]]:
+        """Modo query — conta a chamada e delega ao provedor interno."""
         self._counter.add()
         return self._inner.embed(texts)
+
+    def embed_passages(self, texts: list[str]) -> list[list[float]]:
+        """Modo passage — conta a chamada e delega embed_passages() do interno.
+
+        Sem este método, embed_in_batches() recairia no default embed() da base,
+        fazendo a indexação das políticas com prefixo ``query:`` em vez de ``passage:``.
+        """
+        self._counter.add()
+        return self._inner.embed_passages(texts)
 
 
 # ---------------------------------------------------------------------------

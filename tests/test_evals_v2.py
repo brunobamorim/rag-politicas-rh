@@ -171,6 +171,50 @@ def test_send_to_langfuse_noop_without_key() -> None:
     assert result is False
 
 
+def test_counting_embedder_uses_embed_passages_for_indexing() -> None:
+    """_CountingEmbedder.embed_passages() deve ser chamado pela indexação.
+
+    Sem embed_passages, embed_in_batches() recairia em embed() (modo query),
+    indexando políticas com prefixo 'query:' em vez de 'passage:' — falha silenciosa
+    no Nemotron Embed.
+    """
+    from rag_rh.evals.run import RequestCounter, _CountingEmbedder
+    from rag_rh.providers.fake import FakeEmbeddingProvider
+    from rag_rh.store.base import embed_in_batches
+
+    class _PrefixTracker(FakeEmbeddingProvider):
+        """Registra qual método foi chamado para detectar uso do prefixo errado."""
+        def __init__(self) -> None:
+            super().__init__()
+            self.query_calls: list[list[str]] = []
+            self.passage_calls: list[list[str]] = []
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            self.query_calls.append(texts)
+            return super().embed(texts)
+
+        def embed_passages(self, texts: list[str]) -> list[list[float]]:
+            self.passage_calls.append(texts)
+            return super().embed(texts)
+
+    tracker = _PrefixTracker()
+    counter = RequestCounter(0)
+    counting = _CountingEmbedder(tracker, counter)
+
+    embed_in_batches(counting, ["política de férias", "reembolso de despesas"])
+
+    # Deve ter usado embed_passages (modo passage), NÃO embed (modo query)
+    assert counting.embed_passages(["x"])  # método existe e funciona
+    assert tracker.passage_calls, (
+        "embed_in_batches deveria ter chamado embed_passages() — "
+        "sem isso a indexação usa prefixo 'query:' no Nemotron Embed"
+    )
+    assert not tracker.query_calls, (
+        f"embed_in_batches chamou embed() em vez de embed_passages(): {tracker.query_calls}. "
+        "Isso indexaria as políticas com prefixo 'query:' — resultados errados para Nemotron."
+    )
+
+
 def test_send_to_langfuse_uses_keyword_args() -> None:
     """score_current_trace deve ser chamado com name= e value= (LangFuse v3 API)."""
     from unittest.mock import MagicMock
